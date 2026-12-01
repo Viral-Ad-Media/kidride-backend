@@ -21,7 +21,7 @@ const listPlaces = async (parentId) => {
 
 router.get('/', protect, requireParent, async (req, res) => {
   try {
-    return res.json({ places: await listPlaces(req.user.id) });
+    return res.json({ places: await listPlaces((req.user.familyId || req.user.id)) });
   } catch (error) {
     // Until the SQL is run the booking flow simply shows no saved places.
     if (schemaMissing(error)) return res.json({ places: [], unavailable: true });
@@ -33,12 +33,12 @@ router.post('/', protect, requireParent, async (req, res) => {
   const { place, error: invalid } = parsePlace(req.body);
   if (invalid) return res.status(400).json({ message: invalid });
   try {
-    const existing = await listPlaces(req.user.id);
+    const existing = await listPlaces((req.user.familyId || req.user.id));
     if (existing.length >= MAX_PLACES) return res.status(409).json({ message: `You can save up to ${MAX_PLACES} places. Remove one to add another.` });
     if (existing.some((item) => sameLabel(item.label, place.label))) return res.status(409).json({ message: `You already have a place called ${place.label}. Choose another name or edit that one.` });
-    const { data, error } = await supabaseAdmin.from('saved_places').insert({ parent_id: req.user.id, ...place }).select(COLUMNS).single();
+    const { data, error } = await supabaseAdmin.from('saved_places').insert({ parent_id: (req.user.familyId || req.user.id), ...place }).select(COLUMNS).single();
     if (error) throw error;
-    return res.status(201).json({ place: formatPlace(data), places: await listPlaces(req.user.id) });
+    return res.status(201).json({ place: formatPlace(data), places: await listPlaces((req.user.familyId || req.user.id)) });
   } catch (error) {
     if (schemaMissing(error)) return res.status(503).json({ message: NOT_READY });
     return sendError(res, error, 'Unable to save this place');
@@ -49,15 +49,15 @@ router.put('/:id', protect, requireParent, async (req, res) => {
   const { place, error: invalid } = parsePlace(req.body);
   if (invalid) return res.status(400).json({ message: invalid });
   try {
-    const existing = await listPlaces(req.user.id);
+    const existing = await listPlaces((req.user.familyId || req.user.id));
     if (!existing.some((item) => item.id === req.params.id)) return res.status(404).json({ message: 'Place not found' });
     if (existing.some((item) => item.id !== req.params.id && sameLabel(item.label, place.label))) return res.status(409).json({ message: `You already have a place called ${place.label}.` });
     const { data, error } = await supabaseAdmin.from('saved_places')
       .update({ ...place, updated_at: new Date().toISOString() })
-      .eq('id', req.params.id).eq('parent_id', req.user.id)
+      .eq('id', req.params.id).eq('parent_id', (req.user.familyId || req.user.id))
       .select(COLUMNS).single();
     if (error) throw error;
-    return res.json({ place: formatPlace(data), places: await listPlaces(req.user.id) });
+    return res.json({ place: formatPlace(data), places: await listPlaces((req.user.familyId || req.user.id)) });
   } catch (error) {
     if (schemaMissing(error)) return res.status(503).json({ message: NOT_READY });
     return sendError(res, error, 'Unable to update this place');
@@ -66,10 +66,10 @@ router.put('/:id', protect, requireParent, async (req, res) => {
 
 router.delete('/:id', protect, requireParent, async (req, res) => {
   try {
-    const { data, error } = await supabaseAdmin.from('saved_places').delete().eq('id', req.params.id).eq('parent_id', req.user.id).select('id');
+    const { data, error } = await supabaseAdmin.from('saved_places').delete().eq('id', req.params.id).eq('parent_id', (req.user.familyId || req.user.id)).select('id');
     if (error) throw error;
     if (!data?.length) return res.status(404).json({ message: 'Place not found' });
-    return res.json({ places: await listPlaces(req.user.id) });
+    return res.json({ places: await listPlaces((req.user.familyId || req.user.id)) });
   } catch (error) {
     if (schemaMissing(error)) return res.status(503).json({ message: NOT_READY });
     return sendError(res, error, 'Unable to remove this place');
