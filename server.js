@@ -93,6 +93,8 @@ try {
   router.use('/users/me/trusted-contacts', require('./routes/trustedContactRoutes'));
   router.use('/users/me/places', require('./routes/savedPlaceRoutes'));
   router.use('/family', require('./routes/familyRoutes'));
+  router.use('/places', require('./routes/placeRoutes'));
+  router.use('/directions', require('./routes/directionRoutes'));
   router.use('/users', require('./routes/adminUserRoutes'));
   router.use('/users', require('./routes/userRoutes'));
   router.use('/drivers', require('./routes/driverRoutes'));
@@ -103,7 +105,12 @@ try {
   router.use('/admin/pricing', require('./routes/adminPricingRoutes'));
   router.use('/admin/safety', require('./routes/adminSafetyRoutes'));
   router.use('/rides', require('./routes/rideRoutes'));
+  router.use('/rides', require('./routes/messageRoutes'));
   router.use('/ride-series', require('./routes/seriesRoutes'));
+  router.use('/carpools', require('./routes/carpoolRoutes'));
+  const promotionRoutes = require('./routes/promotionRoutes');
+  router.use('/promotions', promotionRoutes.router);
+  router.use('/admin/promotions', promotionRoutes.admin);
   router.use('/safety-chat', require('./routes/safetyRoutes'));
   router.use('/notification-receipts', require('./routes/receiptRoutes'));
   router.use('/notifications', require('./routes/notificationRoutes'));
