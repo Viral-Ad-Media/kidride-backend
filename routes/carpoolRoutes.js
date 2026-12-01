@@ -127,7 +127,7 @@ const names = (ids, ownChildren) => {
 // Every carpool this parent set up or joined: coming up first, then recent ones.
 router.get('/', protect, requireParent, async (req, res) => {
   try {
-    const { data: mine, error } = await supabaseAdmin.from('carpool_members').select('carpool_id').eq('parent_id', req.user.id);
+    const { data: mine, error } = await supabaseAdmin.from('carpool_members').select('carpool_id').eq('parent_id', (req.user.familyId || req.user.id));
     if (error) throw error;
     const ids = (mine || []).map((row) => row.carpool_id);
     if (!ids.length) return res.json({ carpools: [] });
@@ -152,19 +152,19 @@ router.post('/', protect, requireParent, async (req, res) => {
   if (sending.childIds.length > carpool.seats) return res.status(400).json({ message: `This carpool takes ${carpool.seats} children; you chose ${sending.childIds.length}.` });
   try {
     const { count, error: countError } = await supabaseAdmin.from('carpools').select('id', { count: 'exact', head: true })
-      .eq('organiser_id', req.user.id).eq('status', 'open').gte('pickup_time', new Date(Date.now() - carpools.LATE_BOOKING_MS).toISOString());
+      .eq('organiser_id', (req.user.familyId || req.user.id)).eq('status', 'open').gte('pickup_time', new Date(Date.now() - carpools.LATE_BOOKING_MS).toISOString());
     if (countError) throw countError;
     if (count >= carpools.MAX_OPEN_PER_PARENT) return res.status(409).json({ message: `You can have up to ${carpools.MAX_OPEN_PER_PARENT} carpools waiting to be booked. Book or cancel one first.` });
 
     let created = null;
     // The code is random; on the rare clash with an existing one, another is drawn.
     for (let attempt = 0; attempt < 5 && !created; attempt += 1) {
-      const { data, error } = await supabaseAdmin.from('carpools').insert({ ...carpool, organiser_id: req.user.id, invite_code: carpools.generateCode() }).select('*').single();
+      const { data, error } = await supabaseAdmin.from('carpools').insert({ ...carpool, organiser_id: (req.user.familyId || req.user.id), invite_code: carpools.generateCode() }).select('*').single();
       if (error && error.code !== '23505') throw error;
       created = data || null;
     }
     if (!created) throw new Error('No free invite code');
-    const { error: memberError } = await supabaseAdmin.from('carpool_members').insert({ carpool_id: created.id, parent_id: req.user.id, child_ids: sending.childIds });
+    const { error: memberError } = await supabaseAdmin.from('carpool_members').insert({ carpool_id: created.id, parent_id: (req.user.familyId || req.user.id), child_ids: sending.childIds });
     if (memberError) {
       await supabaseAdmin.from('carpools').delete().eq('id', created.id);
       throw memberError;
@@ -203,8 +203,8 @@ router.post('/join', protect, requireParent, codeLimiter, async (req, res) => {
     if (!found) return res.status(404).json({ message: 'No carpool has that code. Check it with the parent who sent it.' });
     const { carpool, members, state } = await loadForChange(found.id);
     if (state !== 'open') return res.status(409).json({ message: CLOSED[state] });
-    const already = members.some((member) => member.parent_id === req.user.id);
-    await saveChildren(carpool, members, req.user.id, sending.childIds);
+    const already = members.some((member) => member.parent_id === (req.user.familyId || req.user.id));
+    await saveChildren(carpool, members, (req.user.familyId || req.user.id), sending.childIds);
     if (!already) {
       await tell([carpool.organiser_id], `${firstName(req.user.name)} joined ${carpool.name}`, `${names(sending.childIds, req.user.children) || 'Their child'} will ride. Book the ride once everyone is in.`);
     }
@@ -230,12 +230,12 @@ router.get('/:id', protect, requireParent, async (req, res) => {
 router.put('/:id/children', protect, requireParent, async (req, res) => {
   try {
     const { carpool, members, state } = await loadForChange(req.params.id);
-    if (!members.some((member) => member.parent_id === req.user.id)) return res.status(403).json({ message: 'Join this carpool with its code first.' });
+    if (!members.some((member) => member.parent_id === (req.user.familyId || req.user.id))) return res.status(403).json({ message: 'Join this carpool with its code first.' });
     if (state !== 'open') return res.status(409).json({ message: CLOSED[state] });
-    const organiser = carpool.organiser_id === req.user.id;
+    const organiser = carpool.organiser_id === (req.user.familyId || req.user.id);
     const sending = carpools.parseChildIds(req.body.childIds, req.user.children, { allowNone: organiser });
     if (sending.error) return res.status(sending.status || 400).json({ message: sending.error });
-    await saveChildren(carpool, members, req.user.id, sending.childIds);
+    await saveChildren(carpool, members, (req.user.familyId || req.user.id), sending.childIds);
     const [view] = await present(req.user, [carpool]);
     return res.json({ carpool: view });
   } catch (error) {
@@ -247,10 +247,10 @@ router.put('/:id/children', protect, requireParent, async (req, res) => {
 router.delete('/:id/membership', protect, requireParent, async (req, res) => {
   try {
     const { carpool, members, state } = await loadForChange(req.params.id);
-    if (!members.some((member) => member.parent_id === req.user.id)) return res.status(404).json({ message: 'You are not in this carpool.' });
-    if (carpool.organiser_id === req.user.id) return res.status(409).json({ message: 'You set this carpool up. Cancel it instead of leaving.' });
+    if (!members.some((member) => member.parent_id === (req.user.familyId || req.user.id))) return res.status(404).json({ message: 'You are not in this carpool.' });
+    if (carpool.organiser_id === (req.user.familyId || req.user.id)) return res.status(409).json({ message: 'You set this carpool up. Cancel it instead of leaving.' });
     if (state === 'booked') return res.status(409).json({ message: `The ride is already booked. Ask ${firstName((await carpools.loadPeople(supabaseAdmin, [carpool], [])).people.get(carpool.organiser_id)?.name)} to cancel it if your child cannot come.` });
-    const { error } = await supabaseAdmin.from('carpool_members').delete().eq('carpool_id', carpool.id).eq('parent_id', req.user.id);
+    const { error } = await supabaseAdmin.from('carpool_members').delete().eq('carpool_id', carpool.id).eq('parent_id', (req.user.familyId || req.user.id));
     if (error) throw error;
     if (state === 'open') await tell([carpool.organiser_id], `${firstName(req.user.name)} left ${carpool.name}`, 'Their seats are free again.');
     return res.json({ ok: true });
@@ -263,13 +263,13 @@ router.delete('/:id/membership', protect, requireParent, async (req, res) => {
 router.delete('/:id', protect, requireParent, async (req, res) => {
   try {
     const { carpool, members, state } = await loadForChange(req.params.id);
-    if (carpool.organiser_id !== req.user.id) return res.status(403).json({ message: 'Only the parent who set up this carpool can cancel it.' });
+    if (carpool.organiser_id !== (req.user.familyId || req.user.id)) return res.status(403).json({ message: 'Only the parent who set up this carpool can cancel it.' });
     if (state === 'booked') return res.status(409).json({ message: 'Cancel the booked ride first (Rides, then Upcoming). The carpool opens again and can then be cancelled.' });
     if (state === 'cancelled') return res.json({ ok: true });
     const { error } = await supabaseAdmin.from('carpools').update({ status: 'cancelled', updated_at: new Date().toISOString() }).eq('id', carpool.id);
     if (error) throw error;
     if (state === 'open') {
-      await tell(members.map((member) => member.parent_id).filter((id) => id !== req.user.id), `${carpool.name} was cancelled`, `${firstName(req.user.name)} cancelled this carpool. No ride was booked.`);
+      await tell(members.map((member) => member.parent_id).filter((id) => id !== (req.user.familyId || req.user.id)), `${carpool.name} was cancelled`, `${firstName(req.user.name)} cancelled this carpool. No ride was booked.`);
     }
     return res.json({ ok: true });
   } catch (error) {

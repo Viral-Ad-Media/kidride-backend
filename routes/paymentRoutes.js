@@ -21,7 +21,7 @@ const limiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 30, message: 
 router.get('/config', protect, async (req, res) => {
   try {
     if (!payments.enabled()) return res.json({ enabled: false });
-    const account = req.user.role === 'parent' ? await payments.loadAccount(req.user.id) : null;
+    const account = req.user.role === 'parent' ? await payments.loadAccount((req.user.familyId || req.user.id)) : null;
     return res.json({ enabled: true, testMode: payments.testMode(), publishableKey: process.env.STRIPE_PUBLISHABLE_KEY, card: payments.card(account) });
   } catch (error) { return fail(res, error, 'Unable to load payment settings'); }
 });
@@ -41,20 +41,20 @@ router.delete('/card', protect, only('parent'), whenEnabled, async (req, res) =>
 router.get('/rides/:id', protect, whenEnabled, async (req, res) => {
   try {
     const row = await payments.loadRidePayment(req.params.id);
-    if (!row || (req.user.role !== 'admin' && row.parent_id !== req.user.id)) return res.status(404).json({ message: 'No payment for this ride' });
+    if (!row || (req.user.role !== 'admin' && row.parent_id !== (req.user.familyId || req.user.id))) return res.status(404).json({ message: 'No payment for this ride' });
     return res.json({ payment: payments.publicPayment(row) });
   } catch (error) { return fail(res, error, 'Unable to load the payment'); }
 });
 router.post('/rides/:id/action', protect, only('parent'), whenEnabled, limiter, async (req, res) => {
-  try { return res.json(await payments.actionFor(req.params.id, req.user.id)); } catch (error) { return fail(res, error, 'Unable to confirm the payment'); }
+  try { return res.json(await payments.actionFor(req.params.id, (req.user.familyId || req.user.id))); } catch (error) { return fail(res, error, 'Unable to confirm the payment'); }
 });
 router.post('/rides/:id/confirmed', protect, only('parent'), whenEnabled, limiter, async (req, res) => {
-  try { return res.json({ payment: payments.publicPayment(await payments.confirmedByParent(req.params.id, req.user.id)) }); } catch (error) { return fail(res, error, 'Unable to update the payment'); }
+  try { return res.json({ payment: payments.publicPayment(await payments.confirmedByParent(req.params.id, (req.user.familyId || req.user.id))) }); } catch (error) { return fail(res, error, 'Unable to update the payment'); }
 });
 router.post('/rides/:id/retry', protect, whenEnabled, limiter, async (req, res) => {
   try {
     if (!['parent', 'admin'].includes(req.user.role)) return res.status(403).json({ message: 'Not allowed' });
-    return res.json({ payment: payments.publicPayment(await payments.retryRide(req.params.id, req.user.role === 'admin' ? null : req.user.id)) });
+    return res.json({ payment: payments.publicPayment(await payments.retryRide(req.params.id, req.user.role === 'admin' ? null : (req.user.familyId || req.user.id))) });
   } catch (error) { return fail(res, error, 'Unable to retry the payment'); }
 });
 

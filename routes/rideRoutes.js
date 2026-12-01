@@ -216,12 +216,12 @@ router.post('/request', protect, rideRequestLimiter, async (req, res) => {
     });
     if (!quotedFare) return res.status(409).json({ message: 'Fare changed or quote missing. Get a current quote before booking.' });
     // Monthly plan discount, re-checked against this week's cap now.
-    const planned = await subscriptions.priceForParent(req.user.id, quotedFare, normalized.pickupTime || new Date(), (await loadPricing()).timezone);
+    const planned = await subscriptions.priceForParent((req.user.familyId || req.user.id), quotedFare, normalized.pickupTime || new Date(), (await loadPricing()).timezone);
     // A promo code or seasonal offer, re-checked now. A ride gets one discount: whichever is larger.
-    const promo = await promotions.priceForParent(supabaseAdmin, req.user.id, quotedFare, { code: promoCode, planDiscount: planned.discount });
+    const promo = await promotions.priceForParent(supabaseAdmin, (req.user.familyId || req.user.id), quotedFare, { code: promoCode, planDiscount: planned.discount });
     const fare = promo.fare || planned.fare;
     const discount = promo.fare ? 0 : planned.discount;
-    await payments.requireCard(req.user.id);
+    await payments.requireCard((req.user.familyId || req.user.id));
     if (normalized.scheduled) {
       const { count, error: countError } = await supabaseAdmin.from('rides').select('id', { count: 'exact', head: true })
         .eq('parent_id', (req.user.familyId || req.user.id)).eq('is_scheduled', true).is('series_id', null).in('status', scheduling.NOT_STARTED_STATUSES);
@@ -267,7 +267,7 @@ router.post('/request', protect, rideRequestLimiter, async (req, res) => {
       throw error;
     }
 
-    if (promo.promotion) await safely(() => promotions.recordRedemption(supabaseAdmin, promo.promotion, req.user.id, data.id, promo.discount), 'Promotion use not recorded');
+    if (promo.promotion) await safely(() => promotions.recordRedemption(supabaseAdmin, promo.promotion, (req.user.familyId || req.user.id), data.id, promo.discount), 'Promotion use not recorded');
     // From here the carpool is closed to changes, and its other families hear about the ride.
     if (pooled) await safely(() => carpools.markBooked(supabaseAdmin, pooled.carpool.id, data.id), 'Carpool not linked to its ride');
     let createdRide = await fetchRideRowById(data.id);
@@ -368,7 +368,7 @@ router.get('/active', protect, async (req, res) => {
     if (!ride) return res.json(null);
     const payload = formatRideFor(req.user, ride);
     // The parent sees the face of the driver coming for their child, as in other ride apps.
-    const wantsPhoto = req.user.id === ride.parent_id && ride.driver_id && payload.driver && typeof payload.driver === 'object' && !payload.driver.photoUrl;
+    const wantsPhoto = (req.user.familyId || req.user.id) === ride.parent_id && ride.driver_id && payload.driver && typeof payload.driver === 'object' && !payload.driver.photoUrl;
     // Messages waiting in the ride's chat, for the badge on the Message button of both apps.
     const inChat = !!ride.driver_id && !!rideChat.chatRole(req.user, ride);
     const [photoUrl, chat] = await Promise.all([
@@ -515,9 +515,9 @@ router.post('/quotes', protect, async (req, res) => {
   try {
     const pricing = await loadPricing();
     const result = await quoteAllServices(pricing, req.user.id, { pickupCoords, dropoffCoords, pickupAddress, dropoffAddress, scheduledAt, stayMinutes, childCount, stops });
-    const withPlan = await subscriptions.decorateQuotes(req.user.id, result, scheduledAt ? new Date(scheduledAt) : new Date(), pricing.timezone);
+    const withPlan = await subscriptions.decorateQuotes((req.user.familyId || req.user.id), result, scheduledAt ? new Date(scheduledAt) : new Date(), pricing.timezone);
     // A promo code the parent typed, or a seasonal offer open to them: shown where it beats the plan discount.
-    return res.json(await promotions.decorateQuotes(supabaseAdmin, req.user.id, result, withPlan, { code: typeof req.body.promoCode === 'string' ? req.body.promoCode : undefined }));
+    return res.json(await promotions.decorateQuotes(supabaseAdmin, (req.user.familyId || req.user.id), result, withPlan, { code: typeof req.body.promoCode === 'string' ? req.body.promoCode : undefined }));
   }
   catch (error) { return sendError(res, error, 'Unable to price this trip'); }
 });
