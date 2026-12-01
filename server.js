@@ -94,6 +94,7 @@ try {
   router.use('/account', require('./routes/accountRoutes'));
   router.use('/users/me/trusted-contacts', require('./routes/trustedContactRoutes'));
   router.use('/users/me/places', require('./routes/savedPlaceRoutes'));
+  router.use('/family', require('./routes/familyRoutes'));
   router.use('/places', require('./routes/placeRoutes'));
   router.use('/directions', require('./routes/directionRoutes'));
   router.use('/users', require('./routes/adminUserRoutes'));
@@ -204,6 +205,8 @@ if (require.main === module && !process.env.VERCEL) {
     io.on('connection', socket => {
       const user = socket.data.user;
       socket.join(user.id);
+      // A second guardian also follows the family's live ride updates.
+      if (user.familyId && user.familyId !== user.id) socket.join(user.familyId);
       if (isApprovedDriver(user)) socket.join('drivers');
     });
   }
