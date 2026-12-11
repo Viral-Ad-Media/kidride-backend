@@ -35,7 +35,7 @@ The local server defaults to port 5000. Configure the environment before startin
 | `EMAIL_REDIRECT_URL` | Optional page the signup confirmation link returns to (must be in Supabase Auth redirect URLs) |
 | `SENTRY_DSN` | Optional Sentry project DSN for server error monitoring; unset = off. No request bodies, headers or IPs are sent |
 | `SENTRY_ENVIRONMENT` | Optional Sentry environment name (defaults to the Vercel environment) |
-| `STRIPE_SECRET_KEY` | Stripe secret key (`sk_test_...` or `sk_live_...`). Turns on Stripe Identity for drivers and, with the publishable key, card payments |
+| `STRIPE_SECRET_KEY` | Stripe **restricted** key (`rk_test_...` / `rk_live_...`, permissions listed in `lib/stripeApi.js` `REQUIRED_PERMISSIONS`; check it with `npm run stripe:check`). A full `sk_` key also works but is not recommended. Turns on Stripe Identity for drivers and, with the publishable key, card payments |
 | `STRIPE_PUBLISHABLE_KEY` | Stripe publishable key (`pk_...`); the web app fetches it from `GET /api/payments/config`. Both keys set = parents must save a card to book |
 | `STRIPE_WEBHOOK_SECRET` | Signing secret of the Stripe webhook to `/api/webhooks/stripe` (payment_intent.*, charge.dispute.created) |
 | `STRIPE_CONNECT_WEBHOOK_SECRET` | Optional signing secret of the Connect webhook (account.updated) to the same URL; without it payout status refreshes when the driver opens their dashboard |
