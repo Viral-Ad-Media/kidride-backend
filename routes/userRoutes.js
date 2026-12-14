@@ -25,6 +25,7 @@ const { loadSafety } = require('../lib/safetySettings');
 const { normalizeSafety, DEFAULT_SAFETY } = require('../lib/safety');
 const { validateCoordinates, normalizePlate, validPlate, PLATE_MESSAGE } = require('../lib/security');
 const { saveDriverLocation } = require('../lib/dispatch');
+const { normalizeVin, vinError, decodeVin, checkVehicleVin } = require('../lib/vin');
 const router = express.Router();
 
 const formatUser = (user) => ({
@@ -237,6 +238,29 @@ router.get('/driver-application', protect, async (req, res) => {
   } catch (error) { return sendError(res, error, 'Unable to load your application'); }
 });
 
+// VIN lookups go to a free government database; a limit per account keeps it polite.
+const vinLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: parsePositiveInt(process.env.VIN_LOOKUP_MAX_REQUESTS, 30),
+  message: 'Too many VIN lookups. Please try again later.',
+  keyGenerator: (req) => req.user?.id || req.ip
+});
+
+/** The make, model and year a VIN belongs to, so the driver app can fill them in. */
+router.get('/vin/:vin', protect, vinLimiter, async (req, res) => {
+  try {
+    if (req.user.role !== 'driver') return res.status(403).json({ message: 'Driver account required' });
+    const problem = vinError(req.params.vin);
+    if (problem) return res.status(400).json({ message: problem });
+    const decoded = await decodeVin(req.params.vin);
+    if (!decoded) return res.status(404).json({ message: 'We could not find a car for that VIN. Check it, or type the car details in yourself.' });
+    return res.json({ vin: normalizeVin(req.params.vin), ...decoded });
+  } catch (error) {
+    if (error.code === 'unavailable') return res.status(503).json({ message: 'The VIN lookup is not answering right now. Type the car details in yourself.' });
+    return sendError(res, error);
+  }
+});
+
 router.post('/driver-application', protect, async (req, res) => {
   try {
     if (req.user.role !== 'driver') return res.status(403).json({ message: 'Driver account required' });
@@ -250,22 +274,31 @@ router.post('/driver-application', protect, async (req, res) => {
     if (!await validateDocuments(req.user.id, documents)) return res.status(400).json({ message: 'Upload all required documents, face photos and car photos' });
     const { phone, vehicle, make, model, year, color, plate } = req.body;
 
-    const incomingVehicle = vehicle && typeof vehicle === 'object'
-      ? vehicle
-      : { make, model, year, color, plate };
+    // Only the car's own details are kept; a VIN check result is always worked out here.
+    const sentVehicle = vehicle && typeof vehicle === 'object' ? vehicle : { make, model, year, color, plate, vin: req.body.vin };
+    const incomingVehicle = Object.fromEntries(['make', 'model', 'year', 'color', 'plate', 'vin']
+      .filter((key) => sentVehicle[key] !== undefined && sentVehicle[key] !== null && sentVehicle[key] !== '')
+      .map((key) => [key, typeof sentVehicle[key] === 'number' ? String(sentVehicle[key]) : sentVehicle[key]]));
 
     if (typeof phone !== 'string' || !phone.trim() || !['make', 'model', 'year', 'color', 'plate'].every(key => typeof incomingVehicle[key] === 'string' && incomingVehicle[key].trim())) return res.status(400).json({ message: 'Phone and complete vehicle details required' });
     // A plate is 2 to 8 letters and digits (spaces and dashes aside). Anything else is a typing
     // mistake, caught here before the plate photo is read or a person reviews it.
     if (!validPlate(incomingVehicle.plate)) return res.status(400).json({ message: PLATE_MESSAGE });
     incomingVehicle.plate = normalizePlate(incomingVehicle.plate);
+    // The VIN is optional for older app versions; when given it must be right, and is looked up.
+    if (incomingVehicle.vin !== undefined) {
+      const problem = typeof incomingVehicle.vin === 'string' ? vinError(incomingVehicle.vin) : 'Enter the VIN as letters and numbers.';
+      if (problem) return res.status(400).json({ message: problem });
+      incomingVehicle.vin = normalizeVin(incomingVehicle.vin);
+      incomingVehicle.vinCheck = await checkVehicleVin(incomingVehicle);
+    }
     // Expiry dates (YYYY-MM-DD, in the future) so KidRide can ask for new photos before they lapse.
     const futureDate = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && new Date(`${value}T23:59:59Z`) > new Date();
     const { licenseExpiresOn, insuranceExpiresOn } = req.body;
     if (!futureDate(licenseExpiresOn) || !futureDate(insuranceExpiresOn)) return res.status(400).json({ message: 'Enter the expiry dates of your licence and insurance' });
     const wasApproved = req.user.driverApplicationStatus === 'approved';
     const oldVehicle = req.user.vehicle || {};
-    const carChanged = wasApproved && ['make', 'model', 'color', 'plate'].some((key) => String(oldVehicle[key] || '').trim().toLowerCase() !== String(incomingVehicle[key] || '').trim().toLowerCase());
+    const carChanged = wasApproved && ['make', 'model', 'color', 'plate', ...(oldVehicle.vin ? ['vin'] : [])].some((key) => String(oldVehicle[key] || '').trim().toLowerCase() !== String(incomingVehicle[key] || '').trim().toLowerCase());
     const { error: submissionError } = await supabaseAdmin.rpc('submit_driver_application', {
       applicant_id: req.user.id, application_documents: req.body.documents,
       applicant_phone: phone.trim(), applicant_vehicle: incomingVehicle
