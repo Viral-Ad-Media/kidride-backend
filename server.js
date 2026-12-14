@@ -191,7 +191,7 @@ if (require.main === module && !process.env.VERCEL) {
     app.set('io', io);
     io.use(async (socket, next) => {
       try {
-        const decoded = jwt.verify(socket.handshake.auth?.token, process.env.JWT_SECRET);
+        const decoded = jwt.verify(socket.handshake.auth?.token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
         const user = await fetchUserById(decoded.id);
         if (!user || (Number(decoded.tv) || 0) !== user.tokenVersion) throw new Error('Unknown account');
         socket.data.user = user;
