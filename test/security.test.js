@@ -18,7 +18,7 @@ function routes(repository = {}, database = {}, extra = {}) {
   const handlers = {};
   repository = { formatRideFor: (_user, ride) => (repository.formatRide ? repository.formatRide(ride) : ride), ...repository };
   const router = Object.fromEntries(['get','post','put','delete'].map(method => [method, (url,...args) => { handlers[`${method} ${url}`]=args.at(-1); }]));
-  load('routes/rideRoutes.js', { express: { Router: () => router }, '../middleware/authMiddleware': { protect() {} }, '../middleware/rateLimitMiddleware': { createRateLimiter: () => () => {}, parsePositiveInt: (_, fallback) => fallback }, '../config/supabase': { supabaseAdmin: database }, '../lib/repository': repository, '../lib/security': security, '../lib/push': { notifyRide: async () => {} }, '../lib/notifications': { notifyRideEvent: async () => {} }, '../lib/ratings': { MAX_COMMENT_LENGTH: 500 }, '../lib/pricingSettings': { loadPricing: async () => pricing.normalizeSettings({}) }, '../lib/dispatch': { advanceDispatch: async () => {}, releaseDueScheduledRides: async () => 0, fetchLiveOffers: async () => new Map(), setOfferStatus: async () => {}, findNearbyDrivers: async () => [] }, '../lib/safetySettings': { loadSafety: async () => require('../lib/safety').normalizeSafety({}) }, '../lib/incidents': { recordIncident: async (ride) => ({ incident: {}, ride }), listIncidents: async () => [], resolveIncidents: async () => null }, '../lib/sosAlerts': { emailTrustedContacts: async () => ({ count: 0, sending: Promise.resolve() }) }, ...extra });
+  load('routes/rideRoutes.js', { express: { Router: () => router }, '../middleware/authMiddleware': { protect() {} }, '../middleware/rateLimitMiddleware': { createRateLimiter: () => () => {}, parsePositiveInt: (_, fallback) => fallback }, '../config/supabase': { supabaseAdmin: database }, '../lib/repository': repository, '../lib/security': security, '../lib/push': { notifyRide: async () => {} }, '../lib/notifications': { notifyRideEvent: async () => {} }, '../lib/ratings': { MAX_COMMENT_LENGTH: 500, fetchRatingSummaries: async (ids) => new Map(ids.map((id) => [id, { count: 1, average: 5, preciseAverage: 5, compliments: [] }])), fetchFamilyRatingSummaries: async (ids) => new Map(ids.map((id) => [id, { count: 0, average: null, preciseAverage: null, compliments: [] }])) }, '../lib/pricingSettings': { loadPricing: async () => pricing.normalizeSettings({}) }, '../lib/dispatch': { advanceDispatch: async () => {}, releaseDueScheduledRides: async () => 0, fetchLiveOffers: async () => new Map(), setOfferStatus: async () => {}, findNearbyDrivers: async () => [] }, '../lib/safetySettings': { loadSafety: async () => require('../lib/safety').normalizeSafety({}) }, '../lib/seriesGenerator': { generateForParent: async () => 0, generateAll: async () => 0 }, '../lib/incidents': { recordIncident: async (ride) => ({ incident: {}, ride }), listIncidents: async () => [], resolveIncidents: async () => null }, '../lib/driverChecks': { flag: async () => [], isBlocked: async () => false, gateOnline: async () => false, identityState: async () => ({ status: 'none' }) }, '../lib/sosAlerts': { emailTrustedContacts: async () => ({ count: 0, sending: Promise.resolve() }) }, ...extra });
   return handlers;
 }
 test('approval requires role, verification and approved status together', () => {
@@ -28,7 +28,8 @@ test('approval requires role, verification and approved status together', () => 
 });
 test('offer redaction removes child, parent and handoff credentials without changing participant payload', () => {
   const ride={id:'ride',child:'child',parent:'parent',tripCode:'1234',safeWord:'secret',price:25};
-  assert.deepEqual(security.redactOffer(ride),{id:'ride',price:25}); assert.equal(ride.tripCode,'1234');
+  assert.deepEqual(security.redactOffer(ride),{id:'ride',price:25,childCount:1}); assert.equal(ride.tripCode,'1234');
+  assert.deepEqual(security.redactOffer({id:'ride',childIds:['a','b'],children:[{id:'a',name:'Ava'},{id:'b',name:'Leo'}]}),{id:'ride',childCount:2});
 });
 test('GPS rejects strings, nonfinite numbers and out-of-range coordinates', () => {
   assert.equal(security.validateCoordinates({latitude:90,longitude:-180,accuracy:0}),true);
@@ -54,6 +55,26 @@ test('booking rejects a missing, forged or different-trip quote rather than acce
   const cases = [{}, { quoteToken: 'forged' }, { quoteToken: quotes.dropoff_only.quoteToken }, { quoteToken: quotes.pickup_only.quoteToken, dropoffCoords: { lat: 51.6, lng: -0.1 } }];
   for (const extra of cases) { const res=response();await routes()['post /request']({user:{role:'parent',id:'parent',children:[{id:'own'}]},body:{...body,...extra}},res);assert.equal(res.code,409); }
   const res=response();await routes()['post /request']({user:{role:'parent',id:'someone-else',children:[{id:'own'}]},body:{...body,quoteToken:quotes.pickup_only.quoteToken}},res);assert.equal(res.code,409);
+});
+test('several children: own children only, no repeats, at most four, and the quote must be for the same number', async () => {
+  const { quoteAllServices } = require('../lib/fareQuotes');
+  const a = { lat: 51.5, lng: -0.12 }, b = { lat: 51.52, lng: -0.1 };
+  const settings = pricing.normalizeSettings({});
+  const one = await quoteAllServices(settings, 'parent', { pickupCoords: a, dropoffCoords: b, scheduledAt: null, stayMinutes: 60 });
+  const three = await quoteAllServices(settings, 'parent', { pickupCoords: a, dropoffCoords: b, scheduledAt: null, stayMinutes: 60, childCount: 3 });
+  const extra = three.quotes.pickup_only.lines.find((line) => line.key === 'extra_children');
+  assert.equal(extra.amount, 2 * settings.extraChildFee);
+  assert.equal(three.quotes.pickup_only.total, pricing.round2(one.quotes.pickup_only.total + 2 * settings.extraChildFee));
+  assert.equal(one.quotes.pickup_only.lines.some((line) => line.key === 'extra_children'), false);
+  const user = { role: 'parent', id: 'parent', children: [{ id: 'c1' }, { id: 'c2' }, { id: 'c3' }, { id: 'c4' }, { id: 'c5' }] };
+  const body = { pickup: 'A', dropoff: 'B', pickupCoords: a, dropoffCoords: b, serviceType: 'pickup_only' };
+  const send = async (extraBody) => { const res = response(); await routes()['post /request']({ user, body: { ...body, ...extraBody } }, res); return res.code; };
+  assert.equal(await send({ childIds: ['c1', 'other'], quoteToken: three.quotes.pickup_only.quoteToken }), 403);
+  assert.equal(await send({ childIds: ['c1', 'c1'], quoteToken: one.quotes.pickup_only.quoteToken }), 400);
+  assert.equal(await send({ childIds: ['c1', 'c2', 'c3', 'c4', 'c5'], quoteToken: one.quotes.pickup_only.quoteToken }), 400);
+  // A one-child quote cannot book three children, and a three-child quote cannot book one.
+  assert.equal(await send({ childIds: ['c1', 'c2', 'c3'], quoteToken: one.quotes.pickup_only.quoteToken }), 409);
+  assert.equal(await send({ childIds: ['c1'], quoteToken: three.quotes.pickup_only.quoteToken }), 409);
 });
 test('ride writes compare the expected status and assigned driver and report conflicts', async () => {
   const filters=[]; const query={update(){return this;},eq(k,v){filters.push([k,v]);return this;},select(){return this;},async maybeSingle(){return {data:null,error:null};}};
@@ -91,21 +112,27 @@ function authHandlers(supabaseAuth, repository = {}, supabaseAdmin = {}) {
 test('registration requires email confirmation and issues no token', async () => {
   let profile;
   const handlers=authHandlers({auth:{signUp:async()=>({data:{user:{id:'u1',identities:[{}]}},error:null})}},{upsertProfileRow:async row=>{profile=row;}});
-  const res=response();await handlers['/register']({body:{name:'Pat',email:'Pat@Example.test',password:'password',role:'parent'}},res);
+  const res=response();await handlers['/register']({body:{name:'Pat',email:'Pat@Example.test',password:'password',role:'parent',acceptTerms:true}},res);
   assert.equal(res.code,202);assert.equal(res.body.requiresEmailVerification,true);assert.equal(res.body.token,undefined);assert.equal(profile.email,'pat@example.test');
 });
 test('registration for an existing email looks identical and writes no profile', async () => {
   let wrote=false;
   const handlers=authHandlers({auth:{signUp:async()=>({data:{user:{id:'existing',identities:[]}},error:null})}},{upsertProfileRow:async()=>{wrote=true;}});
-  const res=response();await handlers['/register']({body:{name:'Pat',email:'pat@example.test',password:'password'}},res);
+  const res=response();await handlers['/register']({body:{name:'Pat',email:'pat@example.test',password:'password',acceptTerms:true}},res);
   assert.equal(res.code,202);assert.equal(wrote,false);
 });
 test('registration signs the user in when Supabase confirms the email at signup', async () => {
   let profile;
   const user={id:'u2',email:'pat@example.test',email_confirmed_at:'2026-01-01',identities:[{}],user_metadata:{name:'Pat',role:'parent'}};
   const handlers=authHandlers({auth:{signUp:async()=>({data:{user,session:{access_token:'s'}},error:null})}},{upsertProfileRow:async row=>{profile=row;},fetchUserById:async()=>profile&&{id:'u2',name:'Pat',email:profile.email,role:profile.role,tokenVersion:0}});
-  const res=response();await handlers['/register']({body:{name:'Pat',email:'pat@example.test',password:'password',role:'parent'}},res);
+  const res=response();await handlers['/register']({body:{name:'Pat',email:'pat@example.test',password:'password',role:'parent',acceptTerms:true}},res);
   assert.equal(res.code,201);assert.equal(res.body.token,'token');assert.equal(res.body.role,'parent');assert.equal(res.body.requiresEmailVerification,undefined);
+});
+test('registration is refused without agreeing to the terms', async () => {
+  let called=false;
+  const handlers=authHandlers({auth:{signUp:async()=>{called=true;return {data:{},error:null};}}});
+  const res=response();await handlers['/register']({body:{name:'Pat',email:'pat@example.test',password:'password',role:'parent'}},res);
+  assert.equal(res.code,400);assert.equal(called,false);
 });
 test('login is refused until the email is confirmed', async () => {
   for (const result of [{data:{user:null},error:{code:'email_not_confirmed'}},{data:{user:{id:'u1',email_confirmed_at:null}},error:null}]) {
@@ -209,7 +236,7 @@ test('driver presence heartbeat sets or clears last_online_at, drivers only', as
   const router = Object.fromEntries(['get','post','put','delete'].map(method => [method, (url,...args) => { handlers[`${method} ${url}`]=args.at(-1); }]));
   let updated;
   const supabaseAdmin = { from: () => ({ update: (row) => { updated=row; return { eq: async () => ({ error:null }) }; } }) };
-  load('routes/userRoutes.js', { express: { Router: () => router }, '../middleware/authMiddleware': { protect() {} }, '../lib/repository': {}, '../config/supabase': { supabaseAdmin }, '../middleware/rateLimitMiddleware': { createRateLimiter: () => () => {}, parsePositiveInt: (_, f) => f }, '../lib/verification': { REQUIRED_DOCUMENTS: [], MIME_TYPES: new Set() }, '../lib/dispatch': { saveDriverLocation: async () => {} } });
+  load('routes/userRoutes.js', { express: { Router: () => router }, '../middleware/authMiddleware': { protect() {} }, '../lib/repository': {}, '../config/supabase': { supabaseAdmin }, '../middleware/rateLimitMiddleware': { createRateLimiter: () => () => {}, parsePositiveInt: (_, f) => f }, '../lib/verification': { REQUIRED_DOCUMENTS: [], MIME_TYPES: new Set() }, '../lib/dispatch': { saveDriverLocation: async () => {} }, '../lib/driverChecks': { flag: async () => [], isBlocked: async () => false, gateOnline: async () => false, identityState: async () => ({ status: 'none' }) }, '../lib/identityProvider': { isReady: () => false }, '../lib/safetySettings': { loadSafety: async () => require('../lib/safety').normalizeSafety({}) } });
   const presence = handlers['put /me/presence'];
   let res=response(); await presence({ user:{id:'p1',role:'parent'}, body:{online:true} }, res); assert.equal(res.code,403);
   res=response(); await presence({ user:{id:'d1',role:'driver'}, body:{online:true} }, res); assert.equal(res.body.online,true); assert.ok(updated.last_online_at);
@@ -229,12 +256,12 @@ test('protect answers 503, not 401, when the account cannot be loaded', async ()
 function childRoutes(db) {
   const handlers = {};
   const router = Object.fromEntries(['get','post','put','delete'].map(method => [method, (url,...args) => { handlers[`${method} ${url}`]=args.at(-1); }]));
-  load('routes/userRoutes.js', { express: { Router: () => router }, '../middleware/authMiddleware': { protect() {} }, '../lib/repository': { fetchChildrenRowsByParentId: async () => [], formatChild: c => c }, '../config/supabase': { supabaseAdmin: db }, '../middleware/rateLimitMiddleware': { createRateLimiter: () => () => {}, parsePositiveInt: (_, f) => f }, '../lib/verification': { REQUIRED_DOCUMENTS: [], MIME_TYPES: new Set() }, '../lib/dispatch': { saveDriverLocation: async () => {} } });
+  load('routes/userRoutes.js', { express: { Router: () => router }, '../middleware/authMiddleware': { protect() {} }, '../lib/repository': { fetchChildrenRowsByParentId: async () => [], formatChild: c => c }, '../config/supabase': { supabaseAdmin: db }, '../middleware/rateLimitMiddleware': { createRateLimiter: () => () => {}, parsePositiveInt: (_, f) => f }, '../lib/verification': { REQUIRED_DOCUMENTS: [], MIME_TYPES: new Set() }, '../lib/dispatch': { saveDriverLocation: async () => {} }, '../lib/driverChecks': { flag: async () => [], isBlocked: async () => false, gateOnline: async () => false, identityState: async () => ({ status: 'none' }) }, '../lib/identityProvider': { isReady: () => false }, '../lib/safetySettings': { loadSafety: async () => require('../lib/safety').normalizeSafety({}) } });
   return handlers;
 }
 test('parents can edit and remove only their own children; children with ride history are archived', async () => {
   let removed = false, archived = false, activeRide = false, history = false;
-  const ridesQuery = () => { let active = false; const q = { eq: () => q, not: () => { active = true; return q; }, limit: async () => ({ data: (active ? activeRide : history) ? [{ id: 'r1' }] : [], error: null }) }; return q; };
+  const ridesQuery = () => { let active = false; const q = { eq: () => q, contains: () => q, not: () => { active = true; return q; }, limit: async () => ({ data: (active ? activeRide : history) ? [{ id: 'r1' }] : [], error: null }) }; return q; };
   const done = (fn) => { const q = { eq: () => q, then: (r) => { fn(); r({ error: null }); } }; return q; };
   const db = { from: (table) => ({
     select: () => table === 'children' ? { eq: () => ({ maybeSingle: async () => ({ data: { id: 'c1', parent_id: 'p1', archived_at: null }, error: null }) }) } : ridesQuery(),
@@ -321,7 +348,7 @@ function fakeDb(tables) {
   };
   return { db: { from }, log };
 }
-const loadDispatch = (db) => load('lib/dispatch.js', { '../config/supabase': { supabaseAdmin: db }, 'h3-js': require('h3-js') });
+const loadDispatch = (db) => load('lib/dispatch.js', { '../config/supabase': { supabaseAdmin: db }, 'h3-js': require('h3-js'), './driverChecks': { blockedDriverIds: async () => new Set() } });
 const now = () => new Date().toISOString();
 const pickup = { lat: 51.5034, lng: -0.1276 };
 const nearDriver = (id, lat, lng) => ({ driver_id: id, lat, lng, h3_index: require('h3-js').latLngToCell(lat, lng, 8), updated_at: now() });

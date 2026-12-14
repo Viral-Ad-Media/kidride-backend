@@ -21,23 +21,43 @@ The local server defaults to port 5000. Configure the environment before startin
 | `SUPABASE_URL` | Supabase project URL |
 | `SUPABASE_ANON_KEY` | Password login client key |
 | `SUPABASE_SERVICE_ROLE_KEY` | Backend-only auth administration, database, and storage access |
-| `JWT_SECRET` | Strong private secret for KidRide JWTs; tokens expire after 30 days or on `POST /auth/logout` |
+| `JWT_SECRET` | Strong private secret for KidRide JWTs; tokens expire after 30 days, on `POST /auth/logout` with `{ "everywhere": true }`, or on a password reset |
 | `FRONTEND_URLS` | Comma-separated allowed web origins |
 | `NODE_ENV` | Set to `production` to use database-backed rate counters |
 | `TRUST_PROXY_HOPS` | Verified trusted proxy count; defaults to 1 on Vercel, 0 elsewhere |
 | `SERVICE_PRICES_JSON` | Approved positive USD fixed fares by service type |
 | `GEMINI_API_KEY` | Backend-only Gemini key for safety chat |
+| `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` | Browser push alert keys. Make once with `npx web-push generate-vapid-keys`; unset = push off (inbox and email still work) |
+| `VAPID_SUBJECT` | Optional contact for push services, defaults to `mailto:viraladmediacontent@gmail.com` |
 | `EXPO_ACCESS_TOKEN` | Optional Expo server access token when enhanced push security is enabled |
 | `CRON_SECRET` | Private bearer secret for scheduled receipt processing |
 | `UPLOAD_RATE_LIMIT_WINDOW_MS`, `UPLOAD_RATE_LIMIT_MAX_REQUESTS` | Signed verification-upload URLs per driver account (default 30 per hour) |
 | `EMAIL_REDIRECT_URL` | Optional page the signup confirmation link returns to (must be in Supabase Auth redirect URLs) |
+| `SENTRY_DSN` | Optional Sentry project DSN for server error monitoring; unset = off. No request bodies, headers or IPs are sent |
+| `SENTRY_ENVIRONMENT` | Optional Sentry environment name (defaults to the Vercel environment) |
+| `STRIPE_SECRET_KEY` | Stripe **restricted** key (`rk_test_...` / `rk_live_...`, permissions listed in `lib/stripeApi.js` `REQUIRED_PERMISSIONS`; check it with `npm run stripe:check`). A full `sk_` key also works but is not recommended. Turns on Stripe Identity for drivers and, with the publishable key, card payments |
+| `STRIPE_PUBLISHABLE_KEY` | Stripe publishable key (`pk_...`); the web app fetches it from `GET /api/payments/config`. Both keys set = parents must save a card to book |
+| `STRIPE_WEBHOOK_SECRET` | Signing secret of the Stripe webhook to `/api/webhooks/stripe` (payment_intent.*, charge.dispute.created) |
+| `STRIPE_CONNECT_WEBHOOK_SECRET` | Optional signing secret of the Connect webhook (account.updated) to the same URL; without it payout status refreshes when the driver opens their dashboard |
+| `STRIPE_IDENTITY_WEBHOOK_SECRET` | Signing secret of the webhook to `/api/webhooks/stripe-identity` (identity.verification_session.*) |
+| `STRIPE_CONNECT_COUNTRY` | Optional two-letter country for new driver payout accounts; default is the Stripe platform's country |
+| `PAYMENTS_ENABLED` | Set to `false` to keep card payments off while Stripe keys are set (Identity still works) |
+| `PLATE_RECOGNIZER_TOKEN` | Plate Recognizer Snapshot Cloud API token; reads plate photos automatically (free plan: 2,500 a month, 1 per second). Unset or used up = admin compares the plate |
+| `PLATE_RECOGNIZER_REGION` | Optional plate region code such as `us` or `gb` |
 | `PORT` | Local listener port, default 5000 |
 
-Supported fare keys: `pickup_only`, `dropoff_only`, `pickup_and_dropoff`, `stay_with_child_and_dropoff`. Values must be positive numbers with at most two decimal places. Missing/malformed pricing returns 503 for that service; no default free ride is created. This is fixed-service pricing, not distance-based fare calculation, payment collection, or payouts.
+Supported fare keys: `pickup_only`, `dropoff_only`, `pickup_and_dropoff`, `stay_with_child_and_dropoff`. Values must be positive numbers with at most two decimal places. Missing/malformed pricing returns 503 for that service; no default free ride is created. 
 
 Optional throttle controls: `RATE_LIMIT_WINDOW_MS`, `RATE_LIMIT_MAX_REQUESTS` (default 1000 per 15 minutes), `AUTH_RATE_LIMIT_WINDOW_MS`, `AUTH_RATE_LIMIT_MAX_ATTEMPTS` (20 per 15 minutes), `RIDE_REQUEST_RATE_LIMIT_WINDOW_MS`, and `RIDE_REQUEST_RATE_LIMIT_MAX_REQUESTS` (10 per minute). IPs come from Express's configured trusted-proxy chain, not arbitrary forwarded header values. Production counters are shared through a database RPC and fail closed if unavailable.
 
 Never put service-role, JWT, Gemini, cron, or Expo server secrets in client bundles. Revoke any Gemini key previously embedded in the web frontend.
+
+## Health and logs
+
+- `GET /health`: process is alive. `GET /api/health`: configuration loaded (503 if required variables are missing).
+- `GET /api/health/ready`: one cached database read (at most every 30 s); point an uptime monitor here.
+- Every response has an `X-Request-Id`; failed (4xx/5xx) or slow (over 2 s) API calls log one JSON line with that id. 500 responses include `requestId` so a user report can be matched to the log.
+- On start the server logs `[config]` warnings for missing or weak production settings (names only, never values).
 
 ## Database setup and deployment order
 
@@ -61,7 +81,9 @@ All paths below are relative to `/api`. Except registration/login and the schedu
 | --- | --- |
 | `POST /auth/register` | Public; `name`, `email`, `password`, role `parent` or `driver`. Returns 202 `{ requiresEmailVerification: true }` and no token; Supabase emails a confirmation link |
 | `POST /auth/login` | Public password login; 403 `code: email_not_confirmed` until the email is confirmed |
-| `POST /auth/logout` | Revokes every token issued to the account (all devices) |
+| `POST /auth/logout` | Ends this device's session; `{ "everywhere": true }` revokes every token issued to the account (all devices) |
+| `POST /auth/forgot-password` | Emails a one-time reset link (30 minutes); same answer whether or not the email exists |
+| `POST /auth/reset-password` | `{ token, password }` sets the new password and signs out every device |
 | `GET /auth/me` | Current profile |
 | `GET /users/profile`, `PUT /users/profile` | Own profile; editable name, phone, photo URL only |
 | `GET /users/children`, `POST /users/children` | Own child profiles |
@@ -112,7 +134,7 @@ Safety chat uses a server-side Gemini request and is general guidance only. It c
 
 `npm test` runs regression checks for signup roles, ownership, approval, fare authority, credential redaction, coordinate validation, status/cancellation concurrency, and throttling. Validate the migration in staging, then exercise the complete ride flow, signed uploads, push credentials/receipts, and physical-device GPS before operational use.
 
-Payment processing, driver payouts, automated background checks, automated liveness verification, carpool publishing, and continuous background GPS are not implemented. This code update does not itself deploy database changes or provision third-party credentials.
+Automated background checks without a Checkr key, automated liveness verification, carpool publishing, and continuous background GPS are not implemented. This code update does not itself deploy database changes or provision third-party credentials.
 
 ## Vercel startup and troubleshooting
 
