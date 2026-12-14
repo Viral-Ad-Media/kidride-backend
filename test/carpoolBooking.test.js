@@ -43,7 +43,6 @@ const bookingHandler = (db, created) => {
     '../lib/seriesGenerator': { generateForParent: async () => 0, generateAll: async () => 0 },
     '../lib/incidents': { recordIncident: async (ride) => ({ incident: {}, ride }), listIncidents: async () => [], resolveIncidents: async () => null },
     '../lib/driverChecks': { flag: async () => [] },
-    '../lib/subscriptions': { priceForParent: async (_id, fare) => ({ fare, discount: 0 }) },
     '../lib/payments': { requireCard: async () => {} },
     '../lib/driverPhoto': { driverPhotoUrl: async () => null }
   };
@@ -145,7 +144,6 @@ test('a promo code takes its percentage off the booked fare, leaves the driver\'
   const off = Math.round(quote.total * 10) / 100;
   assert.equal(created.row.price, Math.round((quote.total - off) * 100) / 100);
   assert.equal(created.row.driver_earnings, quote.driverEarnings);
-  assert.equal(created.row.subscription_discount, undefined);
   const line = [...created.row.fare_breakdown.lines].at(-1);
   assert.equal(line.key, 'promo');
   assert.equal(line.amount, -off);

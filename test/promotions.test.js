@@ -145,7 +145,7 @@ test('uses are limited per parent (cancelled rides do not count) and in total', 
 const base = { currency: 'USD', quotes: { pickup_only: { ...fare, quoteToken: 'token-a' }, pickup_and_dropoff: { ...fare, total: 40, driverEarnings: 32, quoteToken: 'token-b' } } };
 
 test('fares shown to the parent carry the promotion, with the same quote tokens', async () => {
-  const shown = await promotions.decorateQuotes(memoryDb({ promotions: [promo()] }), P1, base, base, { now: NOW });
+  const shown = await promotions.decorateQuotes(memoryDb({ promotions: [promo()] }), P1, base, { now: NOW });
   assert.equal(shown.quotes.pickup_only.total, 18);
   assert.equal(shown.quotes.pickup_only.quoteToken, 'token-a');
   assert.equal(shown.quotes.pickup_and_dropoff.total, 36);
@@ -155,28 +155,14 @@ test('fares shown to the parent carry the promotion, with the same quote tokens'
   assert.doesNotMatch(JSON.stringify(shown.promo), /max|audience|uses/);
 
   // No promotion: the fares are returned exactly as they came.
-  assert.equal(await promotions.decorateQuotes(memoryDb({ promotions: [] }), P1, base, base, { now: NOW }), base);
+  assert.equal(await promotions.decorateQuotes(memoryDb({ promotions: [] }), P1, base, { now: NOW }), base);
   // A code that cannot be used leaves the fares alone and says why.
-  const bad = await promotions.decorateQuotes(memoryDb({ promotions: [] }), P1, base, base, { code: 'NOPE10', now: NOW });
+  const bad = await promotions.decorateQuotes(memoryDb({ promotions: [] }), P1, base, { code: 'NOPE10', now: NOW });
   assert.equal(bad.quotes.pickup_only.total, 20);
   assert.match(bad.promoError, /not valid/);
   // A database problem never hides the fare.
-  const broken = await promotions.decorateQuotes({ from: () => { throw Object.assign(new Error('no table'), { code: '42P01' }); } }, P1, base, base, { now: NOW });
+  const broken = await promotions.decorateQuotes({ from: () => { throw Object.assign(new Error('no table'), { code: '42P01' }); } }, P1, base, { now: NOW });
   assert.equal(broken, base);
-});
-
-test('with a monthly plan too, each fare keeps whichever discount is larger', async () => {
-  const withPlan = { ...base, plan: { name: 'Family' }, quotes: {
-    pickup_only: { ...fare, total: 17, planDiscount: 3, quoteToken: 'token-a' },
-    pickup_and_dropoff: { ...fare, total: 39, planDiscount: 1, driverEarnings: 32, quoteToken: 'token-b' }
-  } };
-  const shown = await promotions.decorateQuotes(memoryDb({ promotions: [promo()] }), P1, base, withPlan, { now: NOW });
-  // Plan takes $3 off the first, the promotion only $2: the plan stays. On the second the promotion's $4 beats the plan's $1.
-  assert.equal(shown.quotes.pickup_only.total, 17);
-  assert.equal(shown.quotes.pickup_only.planDiscount, 3);
-  assert.equal(shown.quotes.pickup_and_dropoff.total, 36);
-  assert.equal(shown.quotes.pickup_and_dropoff.promoDiscount, 4);
-  assert.equal(shown.plan.name, 'Family');
 });
 
 test('at booking the promotion is checked again, and a code that no longer works stops the booking', async () => {
@@ -185,8 +171,6 @@ test('at booking the promotion is checked again, and a code that no longer works
   assert.equal(priced.fare.total, 18);
   assert.equal(priced.discount, 2);
   assert.equal(priced.promotion.id, 'promo-1');
-  // The plan already takes more off: the promotion steps aside.
-  assert.deepEqual(await promotions.priceForParent(db, P1, fare, { code: 'summer10', planDiscount: 3, now: NOW }), { discount: 0 });
   // No code and no seasonal offer: nothing happens.
   assert.deepEqual(await promotions.priceForParent(db, P1, fare, { now: NOW }), { discount: 0 });
   await assert.rejects(promotions.priceForParent(db, P1, fare, { code: 'EXPIRED1', now: NOW }), { status: 409, code: 'promo_invalid' });
