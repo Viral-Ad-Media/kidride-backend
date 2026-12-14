@@ -21,7 +21,6 @@ const scheduling = require('../lib/scheduling');
 const { loadPricing } = require('../lib/pricingSettings');
 const { cancellationFee } = require('../lib/pricing');
 const { quoteAllServices, verifyQuote } = require('../lib/fareQuotes');
-const subscriptions = require('../lib/subscriptions');
 const { MAX_CHILDREN_PER_RIDE } = require('../lib/pricing');
 const { timingSafeEqual } = require('node:crypto');
 const { loadSafety } = require('../lib/safetySettings');
@@ -206,12 +205,9 @@ router.post('/request', protect, rideRequestLimiter, async (req, res) => {
       childCount: normalized.childIds.length
     });
     if (!quotedFare) return res.status(409).json({ message: 'Fare changed or quote missing. Get a current quote before booking.' });
-    // Monthly plan discount, re-checked against this week's cap now.
-    const planned = await subscriptions.priceForParent((req.user.familyId || req.user.id), quotedFare, normalized.pickupTime || new Date(), (await loadPricing()).timezone);
-    // A promo code or seasonal offer, re-checked now. A ride gets one discount: whichever is larger.
-    const promo = await promotions.priceForParent(supabaseAdmin, (req.user.familyId || req.user.id), quotedFare, { code: promoCode, planDiscount: planned.discount });
-    const fare = promo.fare || planned.fare;
-    const discount = promo.fare ? 0 : planned.discount;
+    // A promo code or seasonal offer, re-checked now.
+    const promo = await promotions.priceForParent(supabaseAdmin, (req.user.familyId || req.user.id), quotedFare, { code: promoCode });
+    const fare = promo.fare || quotedFare;
     await payments.requireCard((req.user.familyId || req.user.id));
     if (normalized.scheduled) {
       const { count, error: countError } = await supabaseAdmin.from('rides').select('id', { count: 'exact', head: true })
@@ -233,7 +229,6 @@ router.post('/request', protect, rideRequestLimiter, async (req, res) => {
         currency: fare.currency,
         driver_earnings: fare.driverEarnings,
         fare_breakdown: { lines: fare.lines, miles: fare.miles, minutes: fare.minutes, stayMinutes: fare.stayMinutes, distanceSource: fare.distanceSource },
-        ...(discount > 0 ? { subscription_discount: discount } : {}),
         trip_code: generateTripCode(),
         safe_word: generateSafeWord(),
         service_type: normalized.serviceType,
@@ -499,11 +494,9 @@ router.post('/quotes', protect, async (req, res) => {
   const childCount = req.body.childCount === undefined ? 1 : req.body.childCount;
   if (!Number.isInteger(childCount) || childCount < 1 || childCount > MAX_CHILDREN_PER_RIDE) return res.status(400).json({ message: `Choose 1 to ${MAX_CHILDREN_PER_RIDE} children` });
   try {
-    const pricing = await loadPricing();
-    const result = await quoteAllServices(pricing, req.user.id, { pickupCoords, dropoffCoords, pickupAddress, dropoffAddress, scheduledAt, stayMinutes, childCount });
-    const withPlan = await subscriptions.decorateQuotes((req.user.familyId || req.user.id), result, scheduledAt ? new Date(scheduledAt) : new Date(), pricing.timezone);
-    // A promo code the parent typed, or a seasonal offer open to them: shown where it beats the plan discount.
-    return res.json(await promotions.decorateQuotes(supabaseAdmin, (req.user.familyId || req.user.id), result, withPlan, { code: typeof req.body.promoCode === 'string' ? req.body.promoCode : undefined }));
+    const result = await quoteAllServices(await loadPricing(), req.user.id, { pickupCoords, dropoffCoords, pickupAddress, dropoffAddress, scheduledAt, stayMinutes, childCount });
+    // A promo code the parent typed, or a seasonal offer open to them.
+    return res.json(await promotions.decorateQuotes(supabaseAdmin, (req.user.familyId || req.user.id), result, { code: typeof req.body.promoCode === 'string' ? req.body.promoCode : undefined }));
   }
   catch (error) { return sendError(res, error, 'Unable to price this trip'); }
 });

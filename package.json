@@ -5,7 +5,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "stripe:check": "node scripts/checkStripeKey.js"
   },
   "keywords": [],
   "author": "",
