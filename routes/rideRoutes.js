@@ -11,19 +11,29 @@ const {
   updateRideRow
 } = require('../lib/repository');
 
-const { isApprovedDriver, ACTIVE_STATUSES, redactOffer, generateTripCode, generateSafeWord, validateCoordinates, parsePlaceCoords } = require('../lib/security');
+const { isSamePlace, SAME_PLACE_MESSAGE, isApprovedDriver, ACTIVE_STATUSES, redactOffer, generateTripCode, generateSafeWord, validateCoordinates, parsePlaceCoords } = require('../lib/security');
 const { notifyRideEvent } = require('../lib/notifications');
 const { sendError } = require('../lib/http');
-const { MAX_COMMENT_LENGTH } = require('../lib/ratings');
+const { fetchRatingSummaries, fetchFamilyRatingSummaries } = require('../lib/ratings');
+const { DRIVER_TAGS, FAMILY_TAGS, tagLabel, parseRating, ratingWindowOpen, needsReview, schemaMissing } = require('../lib/ratingRules');
 const dispatch = require('../lib/dispatch');
 const scheduling = require('../lib/scheduling');
 const { loadPricing } = require('../lib/pricingSettings');
 const { cancellationFee } = require('../lib/pricing');
 const { quoteAllServices, verifyQuote } = require('../lib/fareQuotes');
+const { MAX_CHILDREN_PER_RIDE } = require('../lib/pricing');
 const { timingSafeEqual } = require('node:crypto');
 const { loadSafety } = require('../lib/safetySettings');
 const { DEFAULT_SAFETY, normalizeSafety, tripCodeMatches, evaluatePosition, noShowTerms } = require('../lib/safety');
+const { generateForParent, generateAll } = require('../lib/seriesGenerator');
 const { recordIncident, listIncidents, resolveIncidents } = require('../lib/incidents');
+const driverChecks = require('../lib/driverChecks');
+const { trafficFactor } = require('../lib/routeMetrics');
+const payments = require('../lib/payments');
+const { driverPhotoUrl } = require('../lib/driverPhoto');
+const rideChat = require('../lib/rideChat');
+const carpools = require('../lib/carpools');
+const promotions = require('../lib/promotions');
 
 // Dispatch failures must never break booking, offers or tracking.
 const safely = async (work, label) => { try { return await work(); } catch (error) { console.error(label, error); return undefined; } };
@@ -40,6 +50,8 @@ const emitRideUpdate = (req, ride, event = 'ride_status_updated') => {
 };
 
 const TERMINAL_STATUSES = new Set(['completed', 'cancelled']);
+// The chat of a ride that has ended closes for the parent and the driver; a compressed copy is kept for safety.
+const closeChat = (ride) => (TERMINAL_STATUSES.has(ride.status) ? safely(() => rideChat.archiveRideChat(supabaseAdmin, ride), 'Chat archive failed') : undefined);
 const OPEN_REQUEST_STATUSES = ['requested', 'searching_driver'];
 const UPCOMING_STATUSES = [
   'requested',
@@ -80,15 +92,25 @@ const rideRequestLimiter = createRateLimiter({
 
 const MAX_OPEN_RIDE_FETCH = 100;
 
+// childIds (several children in one car) or the older single childId. Returns
+// distinct ids, first child first, or null when the list is malformed.
+const requestedChildIds = (body) => {
+  const raw = Array.isArray(body.childIds) ? body.childIds : [body.childId || body.child];
+  if (!raw.length || raw.length > MAX_CHILDREN_PER_RIDE || raw.some((id) => typeof id !== 'string' || !id)) return null;
+  const ids = [...new Set(raw)];
+  return ids.length === raw.length ? ids : null;
+};
+
 const normalizeRideRequestPayload = (body) => {
   if (body.serviceType && !VALID_SERVICE_TYPES.includes(body.serviceType)) return { error: 'Invalid service type' };
-  const child = body.childId || body.child;
+  const childIds = requestedChildIds(body);
+  const child = childIds?.[0];
   const pickupLocation = body.pickupLocation || body.pickup;
   const dropoffLocation = body.dropoffLocation || body.dropoff;
   const pickupTime = body.pickupTime ? new Date(body.pickupTime) : undefined;
 
   if (typeof child !== 'string' || typeof pickupLocation !== 'string' || !pickupLocation.trim() || typeof dropoffLocation !== 'string' || !dropoffLocation.trim()) {
-    return { error: 'childId, pickup/pickupLocation, and dropoff/dropoffLocation are required' };
+    return { error: `childIds (1 to ${MAX_CHILDREN_PER_RIDE} different children), pickup/pickupLocation, and dropoff/dropoffLocation are required` };
   }
   if (pickupTime && Number.isNaN(pickupTime.getTime())) {
     return { error: 'pickupTime must be a valid date' };
@@ -102,8 +124,11 @@ const normalizeRideRequestPayload = (body) => {
     return { error: `serviceType must be one of: ${VALID_SERVICE_TYPES.join(', ')}` };
   }
 
+  if (isSamePlace(pickupLocation, dropoffLocation, parsePlaceCoords(body.pickupCoords), parsePlaceCoords(body.dropoffCoords))) return { error: SAME_PLACE_MESSAGE };
+
   return {
     child: String(child),
+    childIds,
     pickupLocation: String(pickupLocation).trim(),
     dropoffLocation: String(dropoffLocation).trim(),
     pickupTime,
@@ -141,26 +166,52 @@ const fetchDeclinedRideIdsByDriver = async (driverId) => {
 router.post('/request', protect, rideRequestLimiter, async (req, res) => {
   try {
     if (req.user.role !== 'parent') return res.status(403).json({ message: 'Only parents can request rides' });
-    const childId = req.body.childId || req.body.child;
-    if (!(req.user.children || []).some(child => child.id === childId)) return res.status(403).json({ message: 'Select a child from your account' });
+    const promoCode = typeof req.body.promoCode === 'string' ? req.body.promoCode : undefined;
+    // The ride of a carpool: its organiser books one ride for every family in it. Who
+    // rides and where is taken from the carpool, never from the request, so a family's
+    // children can only be put in a car their own parent signed them up for.
+    let pooled = null;
+    if (req.body.carpoolId !== undefined && req.body.carpoolId !== null) {
+      pooled = await carpools.prepareBooking(supabaseAdmin, req.user, req.body.carpoolId, { scheduled: req.body.scheduled === true });
+      req.body = {
+        quoteToken: req.body.quoteToken,
+        childIds: pooled.childIds,
+        pickupLocation: pooled.trip.pickupLocation,
+        dropoffLocation: pooled.trip.dropoffLocation,
+        pickupCoords: pooled.trip.pickupCoords,
+        dropoffCoords: pooled.trip.dropoffCoords,
+        pickupTime: pooled.trip.pickupTime || new Date().toISOString(),
+        scheduled: pooled.trip.scheduled,
+        serviceType: 'pickup_only',
+        stayMinutes: 0
+      };
+    }
+    const ownChildIds = new Set(pooled ? pooled.childIds : (req.user.children || []).map((child) => child.id));
+    const childIds = requestedChildIds(req.body);
+    if (childIds && !childIds.every((id) => ownChildIds.has(id))) return res.status(403).json({ message: 'Select children from your account' });
     const normalized = normalizeRideRequestPayload(req.body);
     if (normalized.error) {
       return res.status(normalized.status || 400).json({ message: normalized.error });
     }
 
-    const fare = verifyQuote(req.body.quoteToken, req.user.id, {
+    const quotedFare = verifyQuote(req.body.quoteToken, req.user.id, {
       serviceType: normalized.serviceType,
       pickupCoords: normalized.pickupCoords,
       dropoffCoords: normalized.dropoffCoords,
       pickupAddress: normalized.pickupLocation,
       dropoffAddress: normalized.dropoffLocation,
       scheduledAt: normalized.scheduled ? normalized.pickupTime.toISOString() : null,
-      stayMinutes: normalized.stayMinutes
+      stayMinutes: normalized.stayMinutes,
+      childCount: normalized.childIds.length
     });
-    if (!fare) return res.status(409).json({ message: 'Fare changed or quote missing. Get a current quote before booking.' });
+    if (!quotedFare) return res.status(409).json({ message: 'Fare changed or quote missing. Get a current quote before booking.' });
+    // A promo code or seasonal offer, re-checked now.
+    const promo = await promotions.priceForParent(supabaseAdmin, req.user.id, quotedFare, { code: promoCode });
+    const fare = promo.fare || quotedFare;
+    await payments.requireCard(req.user.id);
     if (normalized.scheduled) {
       const { count, error: countError } = await supabaseAdmin.from('rides').select('id', { count: 'exact', head: true })
-        .eq('parent_id', req.user.id).eq('is_scheduled', true).in('status', scheduling.NOT_STARTED_STATUSES);
+        .eq('parent_id', req.user.id).eq('is_scheduled', true).is('series_id', null).in('status', scheduling.NOT_STARTED_STATUSES);
       if (countError) throw countError;
       if (count >= scheduling.MAX_SCHEDULED_PER_PARENT) return res.status(409).json({ message: `You can have up to ${scheduling.MAX_SCHEDULED_PER_PARENT} upcoming rides. Cancel one to book another.` });
     }
@@ -169,6 +220,7 @@ router.post('/request', protect, rideRequestLimiter, async (req, res) => {
       .insert({
         parent_id: req.user.id,
         child_id: normalized.child,
+        child_ids: normalized.childIds,
         pickup_location: normalized.pickupLocation,
         dropoff_location: normalized.dropoffLocation,
         pickup_time: normalized.pickupTime ? normalized.pickupTime.toISOString() : null,
@@ -200,6 +252,9 @@ router.post('/request', protect, rideRequestLimiter, async (req, res) => {
       throw error;
     }
 
+    if (promo.promotion) await safely(() => promotions.recordRedemption(supabaseAdmin, promo.promotion, req.user.id, data.id, promo.discount), 'Promotion use not recorded');
+    // From here the carpool is closed to changes, and its other families hear about the ride.
+    if (pooled) await safely(() => carpools.markBooked(supabaseAdmin, pooled.carpool.id, data.id), 'Carpool not linked to its ride');
     let createdRide = await fetchRideRowById(data.id);
     if (createdRide.dispatch_state === 'targeted') {
       await safely(() => dispatch.advanceDispatch(createdRide), 'Dispatch failed to start');
@@ -296,7 +351,18 @@ router.get('/active', protect, async (req, res) => {
       }
     }
     if (!ride) return res.json(null);
-    return res.json(searchInfo ? { ...formatRideFor(req.user, ride), dispatch: searchInfo } : formatRideFor(req.user, ride));
+    const payload = formatRideFor(req.user, ride);
+    // The parent sees the face of the driver coming for their child, as in other ride apps.
+    const wantsPhoto = req.user.id === ride.parent_id && ride.driver_id && payload.driver && typeof payload.driver === 'object' && !payload.driver.photoUrl;
+    // Messages waiting in the ride's chat, for the badge on the Message button of both apps.
+    const inChat = !!ride.driver_id && !!rideChat.chatRole(req.user, ride);
+    const [photoUrl, chat] = await Promise.all([
+      wantsPhoto ? safely(() => driverPhotoUrl(ride.driver_id), 'Driver photo failed') : null,
+      inChat ? safely(() => rideChat.unreadSummary(supabaseAdmin, ride, req.user.id), 'Chat summary failed') : null
+    ]);
+    if (wantsPhoto) payload.driver.photoUrl = photoUrl || null;
+    if (inChat) payload.chat = chat || { unread: 0, latest: null };
+    return res.json(searchInfo ? { ...payload, dispatch: searchInfo } : payload);
   } catch (error) {
     return sendError(res, error);
   }
@@ -328,12 +394,28 @@ router.get('/', protect, async (req, res) => {
 
     const rides = await fetchRideRows(query);
     const formatted = rides.map((ride) => formatRideFor(req.user, ride));
-    // Parents see which of their rides they have already rated.
-    if (req.user.role === 'parent' && formatted.length) {
-      const { data: ratings, error: ratingError } = await supabaseAdmin.from('ride_ratings').select('ride_id, stars, comment').in('ride_id', formatted.map((ride) => ride.id));
+    // Each side sees which of their rides they have already rated (parents rate
+    // drivers in ride_ratings, drivers rate families in family_ratings).
+    if (['parent', 'driver'].includes(req.user.role) && formatted.length) {
+      const table = req.user.role === 'parent' ? 'ride_ratings' : 'family_ratings';
+      const ids = formatted.map((ride) => ride.id);
+      let { data: ratings, error: ratingError } = await supabaseAdmin.from(table).select('ride_id, stars, tags, comment').in('ride_id', ids);
+      if (schemaMissing(ratingError)) {
+        ({ data: ratings, error: ratingError } = table === 'family_ratings'
+          ? { data: [], error: null }
+          : await supabaseAdmin.from(table).select('ride_id, stars, comment').in('ride_id', ids));
+      }
       if (ratingError) throw ratingError;
-      const byRide = new Map((ratings || []).map((row) => [row.ride_id, { stars: row.stars, comment: row.comment || null }]));
-      for (const ride of formatted) ride.rating = byRide.get(ride.id) || null;
+      const byRide = new Map((ratings || []).map((row) => [row.ride_id, { stars: row.stars, tags: row.tags || [], comment: row.comment || null }]));
+      for (const ride of formatted) {
+        ride.rating = byRide.get(ride.id) || null;
+        ride.canRate = !ride.rating && ride.status === 'completed' && ratingWindowOpen(rides.find((row) => row.id === ride.id));
+      }
+    }
+    // Parents and admins see each ride's payment once payments are switched on.
+    if (['parent', 'admin'].includes(req.user.role) && payments.enabled()) {
+      const byRide = await payments.paymentsForRides(formatted.map((ride) => ride.id));
+      for (const ride of formatted) ride.payment = byRide.get(ride.id) || null;
     }
     return res.json(formatted);
   } catch (error) {
@@ -346,9 +428,11 @@ router.get('/', protect, async (req, res) => {
 router.get('/scheduled', protect, async (req, res) => {
   try {
     if (req.user.role !== 'parent' && !isApprovedDriver(req.user)) return res.status(403).json({ message: 'Parent or approved driver account required' });
+    if (req.user.role === 'parent') await safely(() => generateForParent(req.user.id), 'Series generation failed');
     await safely(() => dispatch.releaseDueScheduledRides(), 'Scheduled release failed');
+    // Room for one-off rides plus a week of every repeating booking.
     let query = supabaseAdmin.from('rides').select(RIDE_SELECT).eq('is_scheduled', true)
-      .order('pickup_time', { ascending: true }).limit(scheduling.MAX_SCHEDULED_PER_PARENT * 2);
+      .order('pickup_time', { ascending: true }).limit(scheduling.MAX_SCHEDULED_PER_PARENT * 2 + 60);
     query = req.user.role === 'parent'
       ? query.eq('parent_id', req.user.id).in('status', scheduling.NOT_STARTED_STATUSES)
       : query.eq('driver_id', req.user.id).eq('status', 'driver_assigned');
@@ -366,12 +450,13 @@ router.get('/scheduled/dispatch', async (req, res) => {
   const actual = req.headers.authorization || '';
   if (!process.env.CRON_SECRET || actual.length !== expected.length || !timingSafeEqual(Buffer.from(actual), Buffer.from(expected))) return res.status(401).json({ message: 'Not authorized' });
   try {
+    const generated = await safely(() => generateAll(), 'Series generation failed');
     const released = await dispatch.releaseDueScheduledRides();
     const { data: targeted, error } = await supabaseAdmin.from('rides').select('id, status, driver_id, dispatch_state, pickup_coords')
       .eq('dispatch_state', 'targeted').in('status', OPEN_REQUEST_STATUSES).is('driver_id', null).limit(50);
     if (error) throw error;
     for (const ride of targeted || []) await dispatch.advanceDispatch(ride);
-    return res.json({ released, advanced: (targeted || []).length });
+    return res.json({ generated: generated || 0, released, advanced: (targeted || []).length });
   } catch (error) {
     return sendError(res, error, 'Scheduled dispatch failed');
   }
@@ -396,6 +481,7 @@ router.post('/quotes', protect, async (req, res) => {
   const pickupAddress = typeof req.body.pickup === 'string' ? req.body.pickup.trim() : '';
   const dropoffAddress = typeof req.body.dropoff === 'string' ? req.body.dropoff.trim() : '';
   if (!pickupAddress || !dropoffAddress) return res.status(400).json({ message: 'Enter the pickup and drop-off first.' });
+  if (isSamePlace(pickupAddress, dropoffAddress, pickupCoords, dropoffCoords)) return res.status(400).json({ message: SAME_PLACE_MESSAGE });
   let scheduledAt = null;
   if (req.body.scheduled === true) {
     const pickupTime = new Date(req.body.pickupTime);
@@ -405,7 +491,13 @@ router.post('/quotes', protect, async (req, res) => {
   }
   const stayMinutes = req.body.stayMinutes === undefined ? 60 : req.body.stayMinutes;
   if (!Number.isInteger(stayMinutes) || stayMinutes < 0) return res.status(400).json({ message: 'Stay time must be whole minutes' });
-  try { return res.json(await quoteAllServices(await loadPricing(), req.user.id, { pickupCoords, dropoffCoords, pickupAddress, dropoffAddress, scheduledAt, stayMinutes })); }
+  const childCount = req.body.childCount === undefined ? 1 : req.body.childCount;
+  if (!Number.isInteger(childCount) || childCount < 1 || childCount > MAX_CHILDREN_PER_RIDE) return res.status(400).json({ message: `Choose 1 to ${MAX_CHILDREN_PER_RIDE} children` });
+  try {
+    const result = await quoteAllServices(await loadPricing(), req.user.id, { pickupCoords, dropoffCoords, pickupAddress, dropoffAddress, scheduledAt, stayMinutes, childCount });
+    // A promo code the parent typed, or a seasonal offer open to them.
+    return res.json(await promotions.decorateQuotes(supabaseAdmin, req.user.id, result, { code: typeof req.body.promoCode === 'string' ? req.body.promoCode : undefined }));
+  }
   catch (error) { return sendError(res, error, 'Unable to price this trip'); }
 });
 
@@ -419,12 +511,21 @@ router.put('/:id/location', protect, async (req, res) => {
     const driver_location = { latitude: req.body.latitude, longitude: req.body.longitude, accuracy: req.body.accuracy ?? null, heading: req.body.heading ?? null, speed: req.body.speed ?? null, recordedAt: new Date().toISOString() };
     // With the child onboard, watch for the car leaving the route or stopping. Fixes
     // vaguer than 200 m are skipped so poor GPS does not raise false alarms.
+    const position = { lat: req.body.latitude, lng: req.body.longitude };
+    // Traffic on the way to the drop-off, measured once per trip, so stops in known congestion are allowed.
+    if (ride.status === 'child_picked_up' && ride.dropoff_coords && !(ride.monitor && 'trafficFactor' in ride.monitor)) {
+      ride.monitor = { ...(ride.monitor || {}), trafficFactor: (await safely(() => trafficFactor(position, ride.dropoff_coords), 'Traffic lookup failed')) || 1 };
+    }
     const watch = ride.status === 'child_picked_up' && !(req.body.accuracy > 200)
-      ? await safely(async () => evaluatePosition(await safetySettings(), ride, { lat: req.body.latitude, lng: req.body.longitude }), 'Route watch failed')
+      ? await safely(async () => evaluatePosition(await safetySettings(), ride, position), 'Route watch failed')
       : null;
     const updated = await updateRideRow(ride.id, { driver_location, ...(watch ? { monitor: watch.monitor } : {}) }, ride.status, req.user.id);
     for (const alert of watch?.alerts || []) {
+      // Running late is news for the parent, not a safety incident or a re-verification.
+      if (alert.kind === 'running_late') { await safely(() => notifyRideEvent(updated, 'running_late', alert.details), 'Late alert failed'); continue; }
       await safely(() => recordIncident(updated, alert.kind, { location: driver_location, details: alert.details }), 'Route alert failed');
+      // Unusual driving can require the driver to verify again before the next ride.
+      await safely(() => driverChecks.flag(req.user.id, alert.kind, { rideId: ride.id, details: alert.details }), 'Re-verification flag failed');
     }
     return res.json(driver_location);
   } catch (error) { return sendError(res, error); }
@@ -492,6 +593,9 @@ router.put('/:id/accept', protect, async (req, res) => {
     if (existingRide.driver_id && existingRide.driver_id !== req.user.id) {
       return res.status(409).json({ message: 'Ride already accepted by another driver' });
     }
+    if (req.user.role !== 'admin' && await driverChecks.isBlocked(req.user.id)) {
+      return res.status(403).json({ message: 'Complete your verification checks before taking new rides.', code: 'verification_required' });
+    }
     if (req.user.role !== 'admin' && scheduling.isHeld(existingRide)) {
       return res.status(409).json({ message: 'This ride is booked for later and is not open to drivers yet.' });
     }
@@ -533,6 +637,8 @@ router.put('/:id/accept', protect, async (req, res) => {
 
     const payload = formatRide(data);
     await safely(() => dispatch.setOfferStatus(data.id, req.user.id, 'accepted'), 'Offer update failed');
+    // Hold the fare on the parent's card. A failed hold never undoes the booking; the parent is asked to fix their card.
+    await safely(() => payments.authorizeRide(data), 'Payment hold failed');
     const io = req.app.get('io');
     if (io) {
       io.to(data.parent_id).emit('ride_accepted', payload);
@@ -646,13 +752,25 @@ router.put('/:id/status', protect, async (req, res) => {
       if (updateError?.code === '23505') return res.status(409).json({ message: 'Finish your current trip before starting this one.' });
       throw updateError;
     }
+    if (updatedRide.status === 'completed') await safely(() => payments.settleRide(updatedRide, { amount: Number(updatedRide.price), driverAmount: updatedRide.driver_earnings == null ? Number(updatedRide.price) : Number(updatedRide.driver_earnings), purpose: 'ride_fare' }), 'Ride payment failed');
+    if (updatedRide.status === 'cancelled') await settleCancellation(updatedRide);
     await notifyRideEvent(updatedRide);
+    await closeChat(updatedRide);
     emitRideUpdate(req, updatedRide);
     return res.json(formatRideFor(req.user, updatedRide));
   } catch (error) {
     return sendError(res, error);
   }
 });
+
+// A cancelled ride releases its card hold, or charges only the cancellation or
+// no-show fee. A driver who was assigned gets their usual share of that fee.
+const settleCancellation = async (ride) => {
+  if (!payments.enabled()) return;
+  const fee = Number(ride.cancellation_fee) || 0;
+  const share = fee > 0 && ride.driver_id ? ((await safely(loadPricing, 'Pricing failed'))?.driverShare ?? 0.8) : 0;
+  await safely(() => payments.settleRide(ride, { amount: fee, driverAmount: fee * share, purpose: ride.cancel_reason === 'no_show' ? 'no_show_fee' : 'cancellation_fee' }), 'Cancellation payment failed');
+};
 
 const LOCKED_MESSAGE = 'Too many wrong trip codes. This pickup is locked and KidRide support will contact the parent. Do not let the child get in.';
 // Returns null when the entered code matches, else the response to send. Every
@@ -671,6 +789,7 @@ const checkTripCode = async (ride, entered, user) => {
   if (!data) return { status: 409, body: { message: 'Ride changed. Enter the code again.' } };
   const locked = attempt >= max;
   await safely(() => recordIncident(data, 'trip_code', { userId: user.id, role: 'driver', location: data.driver_location || null, details: { attempt, maxAttempts: max, locked } }), 'Trip code incident failed');
+  if (locked) await safely(() => driverChecks.flag(user.id, 'trip_code_locked', { rideId: data.id, details: { attempt } }), 'Re-verification flag failed');
   const left = max - attempt;
   return { status: locked ? 423 : 422, body: { message: locked ? LOCKED_MESSAGE : `That code does not match. Ask for the 4-digit trip code. ${left} ${left === 1 ? 'try' : 'tries'} left.`, locked, attemptsLeft: left } };
 };
@@ -716,7 +835,9 @@ router.put('/:id/cancel', protect, async (req, res) => {
     if (ride.status === 'child_picked_up' && !isAdmin) return res.status(409).json({ message: 'A trip with a child onboard cannot be cancelled. Contact support.' });
     const fee = await parentCancellationFee(ride, isParent && !isAdmin);
     const updatedRide = await updateRideRow(req.params.id, { status: 'cancelled', driver_location: null, cancellation_fee: fee }, ride.status);
+    await settleCancellation(updatedRide);
     await notifyRideEvent(updatedRide);
+    await closeChat(updatedRide);
     emitRideUpdate(req, updatedRide);
     return res.json(formatRideFor(req.user, updatedRide));
   } catch (error) {
@@ -753,6 +874,7 @@ router.post('/:id/sos', protect, sosLimiter, async (req, res) => {
       location,
       details: { ...(note ? { note } : {}), ...(location ? { where: `${location.latitude.toFixed(4)}, ${location.longitude.toFixed(4)}` } : {}) }
     });
+    if (role === 'parent' && ride.driver_id) await safely(() => driverChecks.flag(ride.driver_id, 'parent_sos', { rideId: ride.id }), 'Re-verification flag failed');
     emitRideUpdate(req, updated, 'ride_safety_alert');
     return res.status(201).json({ incident, ride: formatRideFor(req.user, updated) });
   } catch (error) {
@@ -804,31 +926,78 @@ router.put('/:id/no-show', protect, async (req, res) => {
     if (ride.status !== 'driver_arrived_at_pickup') return res.status(409).json({ message: 'Mark that you have arrived at the pickup first.' });
     if (!terms.allowed) return res.status(409).json({ message: 'Keep waiting a little longer before recording a no-show.', availableAt: terms.availableAt });
     const updated = await updateRideRow(ride.id, { status: 'cancelled', driver_location: null, cancellation_fee: terms.fee, cancel_reason: 'no_show' }, 'driver_arrived_at_pickup', req.user.id);
+    await settleCancellation(updated);
     await notifyRideEvent(updated, 'no_show');
+    await closeChat(updated);
     emitRideUpdate(req, updated);
     return res.json(formatRideFor(req.user, updated));
   } catch (error) { return sendError(res, error); }
 });
 
-// The parent rates the driver of their completed ride once: 1-5 stars and an optional comment.
+// The parent rates the driver of their completed ride once: 1-5 stars, tags and an
+// optional comment, within RATING_WINDOW_DAYS of drop-off. Compliments are passed on
+// to the driver; low ratings, and drivers whose rolling average drops under the
+// review line, are flagged to admins.
 router.post('/:id/rating', protect, async (req, res) => {
-  const stars = Number(req.body.stars);
-  if (!Number.isInteger(stars) || stars < 1 || stars > 5) return res.status(400).json({ message: 'Choose between 1 and 5 stars' });
-  const comment = typeof req.body.comment === 'string' ? req.body.comment.trim() : '';
-  if (comment.length > MAX_COMMENT_LENGTH) return res.status(400).json({ message: `Keep the review under ${MAX_COMMENT_LENGTH} characters` });
+  const parsed = parseRating(req.body, DRIVER_TAGS);
+  if (parsed.error) return res.status(400).json({ message: parsed.error });
   try {
     const ride = await fetchRideRowById(req.params.id);
     if (!ride) return res.status(404).json({ message: 'Ride not found' });
     if (req.user.role !== 'parent' || ride.parent_id !== req.user.id) return res.status(403).json({ message: 'Only the parent who booked this ride can rate it' });
     if (ride.status !== 'completed' || !ride.driver_id) return res.status(409).json({ message: 'Only completed rides can be rated' });
-    const { data, error } = await supabaseAdmin.from('ride_ratings')
-      .insert({ ride_id: ride.id, parent_id: req.user.id, driver_id: ride.driver_id, stars, comment: comment || null })
-      .select('stars, comment, created_at').single();
+    if (!ratingWindowOpen(ride)) return res.status(409).json({ message: 'This ride is too old to rate' });
+    const row = { ride_id: ride.id, parent_id: req.user.id, driver_id: ride.driver_id, stars: parsed.stars, comment: parsed.comment };
+    let { data, error } = await supabaseAdmin.from('ride_ratings').insert({ ...row, tags: parsed.tags }).select('stars, tags, comment, created_at').single();
+    if (schemaMissing(error)) ({ data, error } = await supabaseAdmin.from('ride_ratings').insert(row).select('stars, comment, created_at').single());
     if (error?.code === '23505') return res.status(409).json({ message: 'You have already rated this ride' });
     if (error) throw error;
-    return res.status(201).json({ rideId: ride.id, stars: data.stars, comment: data.comment || null, createdAt: data.created_at });
+    if (parsed.stars <= 2) await safely(() => driverChecks.flag(ride.driver_id, 'low_rating', { rideId: ride.id, details: { stars: parsed.stars } }), 'Re-verification flag failed');
+    await safely(async () => {
+      const labels = parsed.tags.map((tag) => tagLabel(DRIVER_TAGS, tag));
+      if (parsed.stars >= 4 && labels.length) await notifyRideEvent(ride, 'compliment', { stars: parsed.stars, labels });
+      const summary = (await fetchRatingSummaries([ride.driver_id])).get(ride.driver_id);
+      const review = needsReview(summary);
+      if (parsed.stars <= 2 || review) await notifyRideEvent(ride, 'rating_low', { stars: parsed.stars, labels, average: summary.average, count: summary.count, review });
+    }, 'Rating follow-up failed');
+    return res.status(201).json({ rideId: ride.id, stars: data.stars, tags: data.tags || [], comment: data.comment || null, createdAt: data.created_at });
   } catch (error) {
     return sendError(res, error, 'Unable to save your rating');
+  }
+});
+
+// The driver rates the family of their completed ride once (Uber-style two-way rating).
+router.post('/:id/family-rating', protect, async (req, res) => {
+  const parsed = parseRating(req.body, FAMILY_TAGS);
+  if (parsed.error) return res.status(400).json({ message: parsed.error });
+  try {
+    const ride = await fetchRideRowById(req.params.id);
+    if (!ride) return res.status(404).json({ message: 'Ride not found' });
+    if (req.user.role !== 'driver' || ride.driver_id !== req.user.id) return res.status(403).json({ message: 'Only the driver of this ride can rate the family' });
+    if (ride.status !== 'completed') return res.status(409).json({ message: 'Only completed rides can be rated' });
+    if (!ratingWindowOpen(ride)) return res.status(409).json({ message: 'This ride is too old to rate' });
+    const { data, error } = await supabaseAdmin.from('family_ratings')
+      .insert({ ride_id: ride.id, driver_id: req.user.id, parent_id: ride.parent_id, stars: parsed.stars, tags: parsed.tags, comment: parsed.comment })
+      .select('stars, tags, comment, created_at').single();
+    if (error?.code === '23505') return res.status(409).json({ message: 'You have already rated this family' });
+    if (error) throw error;
+    return res.status(201).json({ rideId: ride.id, stars: data.stars, tags: data.tags || [], comment: data.comment || null, createdAt: data.created_at });
+  } catch (error) {
+    return sendError(res, error, 'Unable to save your rating');
+  }
+});
+
+// The family's rating, for the driver of the ride (before pickup, like Uber's rider
+// rating) and admins. Comments stay private.
+router.get('/:id/family-rating', protect, async (req, res) => {
+  try {
+    const ride = await fetchRideRowById(req.params.id);
+    if (!ride) return res.status(404).json({ message: 'Ride not found' });
+    if (req.user.role !== 'admin' && ride.driver_id !== req.user.id && ride.parent_id !== req.user.id) return res.status(403).json({ message: 'Not your ride' });
+    const summary = (await fetchFamilyRatingSummaries([ride.parent_id])).get(ride.parent_id);
+    return res.json({ parentId: ride.parent_id, average: summary.average, count: summary.count, compliments: summary.compliments });
+  } catch (error) {
+    return sendError(res, error, 'Unable to load ratings');
   }
 });
 

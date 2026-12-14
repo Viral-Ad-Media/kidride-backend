@@ -1,3 +1,15 @@
 {
-  "regions": ["dub1"]
+  "regions": [
+    "dub1"
+  ],
+  "crons": [
+    {
+      "path": "/api/rides/scheduled/dispatch",
+      "schedule": "0 4 * * *"
+    },
+    {
+      "path": "/api/driver-checks/cron/daily",
+      "schedule": "0 5 * * *"
+    }
+  ]
 }
