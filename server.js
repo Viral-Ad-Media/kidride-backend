@@ -37,7 +37,10 @@ app.post('/api/webhooks/stripe-identity', express.raw({ type: 'application/json'
   try {
     const { parseWebhook } = require('./lib/identityProvider');
     const result = parseWebhook(req.body.toString('utf8'), req.get('stripe-signature'));
-    if (result?.driverId) await require('./lib/driverChecks').applyIdentityResult(result.driverId, result);
+    if (result?.driverId) {
+      await require('./lib/driverChecks').applyIdentityResult(result.driverId, result);
+      await require('./lib/autoApproval').runSafely(result.driverId);
+    }
     return res.json({ received: true });
   } catch (error) {
     if (error.status >= 500 || !error.status) console.error('Identity webhook failed', error.message);
@@ -59,10 +62,22 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json', limit: 
 app.post('/api/webhooks/checkr', express.raw({ type: 'application/json', limit: '200kb' }), async (req, res) => {
   try {
     const result = require('./lib/backgroundCheck').parseCheckrWebhook(req.body.toString('utf8'), req.get('x-checkr-signature'));
-    if (result?.candidateId) await require('./lib/driverChecks').applyBackgroundResult(result);
+    const driverId = result?.candidateId ? await require('./lib/driverChecks').applyBackgroundResult(result) : null;
+    if (driverId) await require('./lib/autoApproval').runSafely(driverId);
     return res.json({ received: true });
   } catch (error) {
     if (error.status >= 500 || !error.status) console.error('Checkr webhook failed', error.message);
+    return res.status(error.status && error.status < 500 ? error.status : 500).json({ message: 'Webhook rejected' });
+  }
+});
+// MeasureOne insurance results: checked by the shared token header, then the report is fetched from MeasureOne.
+app.post('/api/webhooks/measureone', express.json({ limit: '200kb' }), async (req, res) => {
+  try {
+    const { handleWebhook } = require('./lib/insuranceVerification');
+    await handleWebhook(req.body, req.get('x-kidride-token'));
+    return res.json({ received: true });
+  } catch (error) {
+    if (error.status >= 500 || !error.status) console.error('MeasureOne webhook failed', error.message);
     return res.status(error.status && error.status < 500 ? error.status : 500).json({ message: 'Webhook rejected' });
   }
 });

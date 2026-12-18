@@ -8,6 +8,9 @@ const { timingSafeEqual } = require('node:crypto');
 const { loadSafety } = require('../lib/safetySettings');
 const { normalizeSafety, DEFAULT_SAFETY } = require('../lib/safety');
 const backgroundCheck = require('../lib/backgroundCheck');
+const autoApproval = require('../lib/autoApproval');
+const insuranceVerification = require('../lib/insuranceVerification');
+const { supabaseAdmin } = require('../config/supabase');
 
 const settings = async () => { try { return await loadSafety(); } catch { return normalizeSafety(DEFAULT_SAFETY); } };
 
@@ -40,8 +43,28 @@ router.post('/identity/start', protect, requireDriver, limiter, async (req, res)
 });
 
 router.post('/identity/refresh', protect, requireDriver, async (req, res) => {
-  try { const { sessionId, ...state } = await checks.refreshIdentity(req.user.id); return res.json(state); }
+  try {
+    const { sessionId, ...state } = await checks.refreshIdentity(req.user.id);
+    await autoApproval.runSafely(req.user.id);
+    return res.json(state);
+  }
   catch (error) { return fail(res, error, 'Unable to check ID verification'); }
+});
+
+// A pending applicant's checklist: runs the automatic checks again (cheap: face and plate
+// results are reused) and returns each check's status and the steps the driver can do.
+router.post('/application/check', protect, requireDriver, limiter, async (req, res) => {
+  try {
+    if (req.user.driverApplicationStatus === 'pending') { try { await checks.refreshIdentity(req.user.id); } catch { /* the check list still loads */ } }
+    const review = req.user.driverApplicationStatus === 'pending' ? await autoApproval.run(req.user.id) : null;
+    const { data: profile } = await supabaseAdmin.from('profiles').select('driver_application_status').eq('id', req.user.id).single();
+    return res.json({ status: profile?.driver_application_status || req.user.driverApplicationStatus, decision: review?.decision || null, steps: autoApproval.forDriver(review) });
+  } catch (error) { return fail(res, error, 'Unable to check your application'); }
+});
+
+router.post('/insurance/start', protect, requireDriver, limiter, async (req, res) => {
+  try { return res.json(await insuranceVerification.start(req.user)); }
+  catch (error) { return fail(res, error, 'Unable to start the insurance check'); }
 });
 
 router.post('/background/start', protect, requireDriver, limiter, async (req, res) => {
@@ -54,7 +77,12 @@ router.get('/cron/daily', async (req, res) => {
   const expected = `Bearer ${process.env.CRON_SECRET || ''}`;
   const actual = String(req.get('authorization') || '');
   if (!process.env.CRON_SECRET || actual.length !== expected.length || !timingSafeEqual(Buffer.from(actual), Buffer.from(expected))) return res.status(401).json({ message: 'Not authorized' });
-  try { return res.json(await checks.runDaily(await settings())); }
+  try {
+    const result = await checks.runDaily(await settings());
+    let applications = null;
+    try { applications = await autoApproval.runAllPending(); } catch (error) { console.error('Automatic approval job failed', error); }
+    return res.json({ ...result, applications });
+  }
   catch (error) { return fail(res, error, 'Daily verification job failed'); }
 });
 

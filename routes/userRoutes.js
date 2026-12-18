@@ -20,6 +20,7 @@ const currentReviews = (documents, reviews) => Object.fromEntries(Object.entries
   .filter(([kind, review]) => documents?.[kind] && review?.path === documents[kind] && ['approved', 'reupload'].includes(review.status))
   .map(([kind, review]) => [kind, { status: review.status, note: review.note || null }]));
 const driverChecks = require('../lib/driverChecks');
+const autoApproval = require('../lib/autoApproval');
 const identityProvider = require('../lib/identityProvider');
 const { loadSafety } = require('../lib/safetySettings');
 const { normalizeSafety, DEFAULT_SAFETY } = require('../lib/safety');
@@ -330,6 +331,8 @@ router.post('/driver-application', protect, async (req, res) => {
     if (carChanged) { try { await driverChecks.flag(req.user.id, 'details_changed', { details: { changed: 'vehicle' } }); } catch (error) { console.error('Re-verification flag failed', error); } }
     // New applicants verify their identity and do a first face check (the reference for later checks).
     try { await driverChecks.flag(req.user.id, 'onboarding'); } catch (error) { console.error('Onboarding checks not created', error); }
+    // Automatic checks (face, plate, VIN...) start now; approval follows once the driver's own steps are done.
+    await autoApproval.runSafely(req.user.id);
 
     const updatedUser = await fetchUserById(req.user.id);
 
@@ -415,8 +418,18 @@ router.get('/driver-applications/:id', protect, async (req, res) => {
       if (!urls[index]?.signedUrl) throw new Error('Document link unavailable');
       documents[kind] = urls[index].signedUrl;
     });
-    return res.json({ documents, submittedAt: data.submitted_at, reviews: currentReviews(data.documents, data.document_reviews), labels: DOCUMENT_LABELS });
+    return res.json({ documents, submittedAt: data.submitted_at, reviews: currentReviews(data.documents, data.document_reviews), labels: DOCUMENT_LABELS, autoReview: data.auto_review?.submittedAt === data.submitted_at ? data.auto_review : null, insurance: data.insurance_verification ? { status: data.insurance_verification.status, reason: data.insurance_verification.reason || null, summary: data.insurance_verification.summary || null } : null });
   } catch { return res.status(404).json({ message: 'Application unavailable' }); }
+});
+
+// Admin: run the automatic checks again now (after fixing a setting, or to see the latest).
+router.post('/driver-applications/:id/auto-review', protect, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ message: 'Admin required' });
+  try {
+    const review = await autoApproval.run(req.params.id);
+    if (!review) return res.status(409).json({ message: 'Pending driver application required' });
+    return res.json(review);
+  } catch (error) { return sendError(res, error, 'Unable to run the automatic checks'); }
 });
 
 // Per-document decision on a pending application: approve it, or ask for it again (with a note).
