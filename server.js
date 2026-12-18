@@ -19,6 +19,13 @@ const defaultOrigins = isProduction() ? 'https://kid-ride.vercel.app' : 'http://
 const allowedOrigins = (process.env.FRONTEND_URLS || defaultOrigins)
   .split(',').map(origin => origin.trim().replace(/\/+$/, '')).filter(Boolean);
 app.use(requestContext);
+// Tester feedback form on the test-apps site. It has its own origin list, body
+// size and rate limit, so it is mounted before the website's CORS rule.
+let testerFeedback = null;
+try { testerFeedback = require('./routes/testerFeedbackRoutes'); } catch (error) { console.error('Tester feedback routes failed to load:', error); }
+app.use('/api/tester-feedback', (req, res, next) => (testerFeedback
+  ? testerFeedback.publicRouter(req, res, next)
+  : res.status(503).json({ message: 'Feedback is not available right now. Please try again later.' })));
 app.use(cors({
   origin: (origin, callback) => !origin || allowedOrigins.includes(origin)
     ? callback(null, true) : callback(Object.assign(new Error('Origin not allowed'), { status: 403 })),
@@ -110,6 +117,7 @@ try {
   const promotionRoutes = require('./routes/promotionRoutes');
   router.use('/promotions', promotionRoutes.router);
   router.use('/admin/promotions', promotionRoutes.admin);
+  router.use('/admin/tester-feedback', require('./routes/testerFeedbackRoutes').admin);
   router.use('/safety-chat', require('./routes/safetyRoutes'));
   router.use('/notification-receipts', require('./routes/receiptRoutes'));
   router.use('/notifications', require('./routes/notificationRoutes'));
