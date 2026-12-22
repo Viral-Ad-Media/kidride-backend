@@ -7,6 +7,7 @@ const { createRateLimiter, parsePositiveInt } = require('./middleware/rateLimitM
 const { requestContext } = require('./middleware/requestContext');
 const { initMonitoring, captureError, flushMonitoring } = require('./lib/monitoring');
 const { logEnvironmentWarnings, isProduction } = require('./lib/envCheck');
+const { listenWithPortFallback } = require('./lib/listenWithPortFallback');
 
 initMonitoring();
 logEnvironmentWarnings();
@@ -227,5 +228,16 @@ if (require.main === module && !process.env.VERCEL) {
       if (isApprovedDriver(user)) socket.join('drivers');
     });
   }
-  server.listen(process.env.PORT || 5000, () => console.log('KidRide server listening'));
+  const startPort = process.env.PORT ? Number(process.env.PORT) : 5000;
+  listenWithPortFallback(server, startPort, !process.env.PORT)
+    .then(port => {
+      console.log(`KidRide server listening at http://localhost:${port}`);
+      if (startPort !== 0 && port !== startPort) {
+        console.warn(`Port ${startPort} is occupied. Set VITE_API_BASE_URL=http://localhost:${port}/api for the web app.`);
+      }
+    })
+    .catch(error => {
+      console.error(`KidRide server failed to listen on port ${startPort}:`, error);
+      process.exitCode = 1;
+    });
 }

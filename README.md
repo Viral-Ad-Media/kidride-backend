@@ -12,7 +12,7 @@ npm start
 npm test
 ```
 
-The local server defaults to port 5000. Configure the environment before starting; Supabase credentials are required for API routes. Invalid configuration returns HTTP 503 and logs the initialization exception without terminating the worker.
+The local server starts on port 5000 and automatically tries successive ports if 5000 is already occupied. It prints the selected port and the web-app API URL to use if it had to move. Set `VITE_API_BASE_URL` in the web app to that printed URL and restart the web app. Setting `PORT` pins the backend to that port; it will report an error rather than switch if that port is occupied. Configure the environment before starting; Supabase credentials are required for API routes. Invalid configuration returns HTTP 503 and logs the initialization exception without terminating the worker.
 
 ## Environment
 
@@ -44,7 +44,7 @@ The local server defaults to port 5000. Configure the environment before startin
 | `PAYMENTS_ENABLED` | Set to `false` to keep card payments off while Stripe keys are set (Identity still works) |
 | `PLATE_RECOGNIZER_TOKEN` | Plate Recognizer Snapshot Cloud API token; reads plate photos automatically (free plan: 2,500 a month, 1 per second). Unset or used up = admin compares the plate |
 | `PLATE_RECOGNIZER_REGION` | Optional plate region code such as `us` or `gb` |
-| `PORT` | Local listener port, default 5000 |
+| `PORT` | Optional fixed local listener port; unset starts at 5000 and falls back to successive available ports |
 
 Supported fare keys: `pickup_only`, `dropoff_only`, `pickup_and_dropoff`, `stay_with_child_and_dropoff`. Values must be positive numbers with at most two decimal places. Missing/malformed pricing returns 503 for that service; no default free ride is created. 
 
@@ -65,6 +65,7 @@ Never put service-role, JWT, Gemini, cron, or Expo server secrets in client bund
 2. Apply `supabase/migrations/2026-10-04_security_services.sql` for new and existing projects.
    Then apply `supabase/migrations/2026-10-14_session_revocation_and_integrity.sql`: it adds `profiles.token_version` (session revocation), the `driver_ride_summary` RPC, clears GPS on finished rides, and makes `rides.child_id` a real foreign key to `children`. That last step aborts if any ride references a missing or malformed child; review and fix those rows before re-running. It adds private service tables, GPS data, active-ride uniqueness, distributed rate limiting, and the private verification bucket. It removes direct client write permissions.
 3. If unique-index creation fails because an account has multiple active rides, the migration aborts. Review those rides with their participants and resolve them deliberately before retrying; the migration never silently cancels live trips.
+   Before deploying the matching backend, apply every remaining SQL migration in `supabase/migrations` in filename order. In particular, `20261110_test_run_fixes.sql` adds `driver_checks.due_at`; without it, driver verification and nearest-driver dispatch fail. This migration is safe to rerun.
 4. In Supabase Auth settings, enable **Confirm email** and configure SMTP; registration depends on it to prove email ownership.
 5. Configure environment variables and operator-approved fare values, then deploy this backend.
 6. Deploy the coordinated web/mobile clients. Old clients do not support quotes and signed verification uploads.
