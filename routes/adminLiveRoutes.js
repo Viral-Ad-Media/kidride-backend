@@ -45,6 +45,7 @@ router.get('/', protect, async (req, res) => {
           phone: profile.phone || null,
           vehicle: [vehicle.color, vehicle.make, vehicle.model].filter(Boolean).join(' ') || null,
           plate: vehicle.plate || null,
+          plateState: vehicle.plateState || null,
           lat: row.lat,
           lng: row.lng,
           heading: row.heading ?? null,

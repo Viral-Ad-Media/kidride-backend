@@ -24,7 +24,7 @@ const autoApproval = require('../lib/autoApproval');
 const identityProvider = require('../lib/identityProvider');
 const { loadSafety } = require('../lib/safetySettings');
 const { normalizeSafety, DEFAULT_SAFETY } = require('../lib/safety');
-const { validateCoordinates, normalizePlate, validPlate, PLATE_MESSAGE } = require('../lib/security');
+const { validateCoordinates, normalizePlate, validPlate, PLATE_MESSAGE, normalizePlateState, validPlateState, PLATE_STATE_MESSAGE } = require('../lib/security');
 const { saveDriverLocation } = require('../lib/dispatch');
 const { normalizeVin, vinError, decodeVin, checkVehicleVin } = require('../lib/vin');
 const router = express.Router();
@@ -293,8 +293,8 @@ router.post('/driver-application', protect, async (req, res) => {
     const { phone, vehicle, make, model, year, color, plate } = req.body;
 
     // Only the car's own details are kept; a VIN check result is always worked out here.
-    const sentVehicle = vehicle && typeof vehicle === 'object' ? vehicle : { make, model, year, color, plate, vin: req.body.vin };
-    const incomingVehicle = Object.fromEntries(['make', 'model', 'year', 'color', 'plate', 'vin']
+    const sentVehicle = vehicle && typeof vehicle === 'object' ? vehicle : { make, model, year, color, plate, plateState: req.body.plateState, vin: req.body.vin };
+    const incomingVehicle = Object.fromEntries(['make', 'model', 'year', 'color', 'plate', 'plateState', 'vin']
       .filter((key) => sentVehicle[key] !== undefined && sentVehicle[key] !== null && sentVehicle[key] !== '')
       .map((key) => [key, typeof sentVehicle[key] === 'number' ? String(sentVehicle[key]) : sentVehicle[key]]));
 
@@ -303,6 +303,11 @@ router.post('/driver-application', protect, async (req, res) => {
     // mistake, caught here before the plate photo is read or a person reviews it.
     if (!validPlate(incomingVehicle.plate)) return res.status(400).json({ message: PLATE_MESSAGE });
     incomingVehicle.plate = normalizePlate(incomingVehicle.plate);
+    // The plate's state is optional for older app versions; when given it must be a real one.
+    if (incomingVehicle.plateState !== undefined) {
+      if (!validPlateState(incomingVehicle.plateState)) return res.status(400).json({ message: PLATE_STATE_MESSAGE });
+      incomingVehicle.plateState = normalizePlateState(incomingVehicle.plateState);
+    }
     // The VIN is optional for older app versions; when given it must be right, and is looked up.
     if (incomingVehicle.vin !== undefined) {
       const problem = typeof incomingVehicle.vin === 'string' ? vinError(incomingVehicle.vin) : 'Enter the VIN as letters and numbers.';
@@ -316,7 +321,7 @@ router.post('/driver-application', protect, async (req, res) => {
     if (!futureDate(licenseExpiresOn) || !futureDate(insuranceExpiresOn)) return res.status(400).json({ message: 'Enter the expiry dates of your licence and insurance' });
     const wasApproved = req.user.driverApplicationStatus === 'approved';
     const oldVehicle = req.user.vehicle || {};
-    const carChanged = wasApproved && ['make', 'model', 'color', 'plate', ...(oldVehicle.vin ? ['vin'] : [])].some((key) => String(oldVehicle[key] || '').trim().toLowerCase() !== String(incomingVehicle[key] || '').trim().toLowerCase());
+    const carChanged = wasApproved && ['make', 'model', 'color', 'plate', ...(oldVehicle.plateState ? ['plateState'] : []), ...(oldVehicle.vin ? ['vin'] : [])].some((key) => String(oldVehicle[key] || '').trim().toLowerCase() !== String(incomingVehicle[key] || '').trim().toLowerCase());
     const { error: submissionError } = await supabaseAdmin.rpc('submit_driver_application', {
       applicant_id: req.user.id, application_documents: req.body.documents,
       applicant_phone: phone.trim(), applicant_vehicle: incomingVehicle
