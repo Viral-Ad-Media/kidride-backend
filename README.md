@@ -66,7 +66,7 @@ Never put service-role, JWT, Gemini, cron, or Expo server secrets in client bund
    Then apply `supabase/migrations/2026-10-14_session_revocation_and_integrity.sql`: it adds `profiles.token_version` (session revocation), the `driver_ride_summary` RPC, clears GPS on finished rides, and makes `rides.child_id` a real foreign key to `children`. That last step aborts if any ride references a missing or malformed child; review and fix those rows before re-running. It adds private service tables, GPS data, active-ride uniqueness, distributed rate limiting, and the private verification bucket. It removes direct client write permissions.
 3. If unique-index creation fails because an account has multiple active rides, the migration aborts. Review those rides with their participants and resolve them deliberately before retrying; the migration never silently cancels live trips.
    Before deploying the matching backend, apply every remaining SQL migration in `supabase/migrations` in filename order. In particular, `20261110_test_run_fixes.sql` adds `driver_checks.due_at`; without it, driver verification and nearest-driver dispatch fail. This migration is safe to rerun.
-4. In Supabase Auth settings, enable **Confirm email** and configure SMTP; registration depends on it to prove email ownership.
+4. Set `RESEND_API_KEY` and `EMAIL_FROM` (an address on a domain verified in Resend); sign-up depends on them, because the backend emails the codes itself. Supabase SMTP is not used for sign-up.
 5. Configure environment variables and operator-approved fare values, then deploy this backend.
 6. Deploy the coordinated web/mobile clients. Old clients do not support quotes and signed verification uploads.
 7. Configure both mobile EAS projects' APNs/FCM credentials and Maps SDK keys. Test notifications and foreground GPS on physical devices.
@@ -80,7 +80,7 @@ All paths below are relative to `/api`. Except registration/login and the schedu
 
 | Method and path | Access / purpose |
 | --- | --- |
-| `POST /auth/register` | Public; `name`, `email`, `password`, role `parent` or `driver`. Returns 202 `{ requiresEmailVerification: true }` and no token; Supabase emails a confirmation link |
+| `POST /auth/register` | Public; `name`, `email`, `password`, role `parent` or `driver`. Returns 202 `{ requiresEmailVerification: true }` and no token; the backend emails a code. `POST /auth/send-code` sends a new one and `POST /auth/verify-code` redeems it for a session |
 | `POST /auth/login` | Public password login; 403 `code: email_not_confirmed` until the email is confirmed |
 | `POST /auth/logout` | Ends this device's session; `{ "everywhere": true }` revokes every token issued to the account (all devices) |
 | `POST /auth/forgot-password` | Emails a one-time reset link (30 minutes); same answer whether or not the email exists |
