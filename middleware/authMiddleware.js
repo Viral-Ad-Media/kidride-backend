@@ -15,6 +15,9 @@ const protect = async (req, res, next) => {
     return res.status(401).json({ message: 'Not authorized, token failed' });
   }
 
+  // Other tokens signed with this secret (fare quotes, device keys) are not sessions.
+  if (!decoded.id || decoded.aud) return res.status(401).json({ message: 'Not authorized, token failed' });
+
   // A database or network failure is not an auth failure: answer 503 so the
   // app keeps the session and retries instead of signing the user out.
   let user;

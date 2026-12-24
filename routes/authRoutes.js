@@ -35,6 +35,12 @@ const normalizeEmail = (value = '') => value.trim().toLowerCase();
 // `tv` ties the token to profiles.token_version; bumping it revokes the token.
 const generateToken = (user) => jwt.sign({ id: user.id, tv: user.tokenVersion || 0 }, process.env.JWT_SECRET, { algorithm: 'HS256', expiresIn: '30d' });
 
+// Face or fingerprint sign-in. The phone keeps this key behind its own biometric lock and swaps it for a
+// session. It carries `sub`, not `id`, so it is never accepted as a session itself; changing the password
+// or logging out everywhere (token_version) ends it like any other token.
+const DEVICE_AUDIENCE = 'kidride-device';
+const generateDeviceToken = (user) => jwt.sign({ sub: user.id, tv: user.tokenVersion || 0 }, process.env.JWT_SECRET, { algorithm: 'HS256', audience: DEVICE_AUDIENCE, expiresIn: '90d' });
+
 const formatAuthUser = (user, token) => {
   const payload = {
     id: user.id,
@@ -216,6 +222,24 @@ router.post('/login', authLimiter, async (req, res) => {
   } catch (error) {
     return sendError(res, error, 'Unable to log in right now');
   }
+});
+
+// The phone apps call this when they open, so people who use them stay signed in. The website does not:
+// its sessions end 30 days after signing in.
+router.post('/renew', protect, (req, res) => res.json({ token: generateToken(req.user) }));
+
+router.post('/device-token', protect, (req, res) => res.json({ deviceToken: generateDeviceToken(req.user) }));
+
+router.post('/device-login', authLimiter, async (req, res) => {
+  const ended = () => res.status(401).json({ message: 'Face or fingerprint sign-in has expired on this phone. Sign in another way, then turn it on again.', code: 'device_expired' });
+  let decoded;
+  try { decoded = jwt.verify(req.body.deviceToken, process.env.JWT_SECRET, { algorithms: ['HS256'], audience: DEVICE_AUDIENCE }); }
+  catch { return ended(); }
+  try {
+    const user = await fetchUserById(decoded.sub);
+    if (!user || (Number(decoded.tv) || 0) !== (user.tokenVersion || 0)) return ended();
+    return res.json(await resolveAuthenticatedUser(user.id, true));
+  } catch (error) { return sendError(res, error, 'Unable to sign in right now'); }
 });
 
 // Forgot password. The answer is the same whether or not the email has an account.
