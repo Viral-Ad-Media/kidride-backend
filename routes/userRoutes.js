@@ -21,6 +21,7 @@ const currentReviews = (documents, reviews) => Object.fromEntries(Object.entries
   .map(([kind, review]) => [kind, { status: review.status, note: review.note || null }]));
 const driverChecks = require('../lib/driverChecks');
 const autoApproval = require('../lib/autoApproval');
+const photoCheck = require('../lib/photoCheck');
 const identityProvider = require('../lib/identityProvider');
 const { loadSafety } = require('../lib/safetySettings');
 const { normalizeSafety, DEFAULT_SAFETY } = require('../lib/safety');
@@ -322,6 +323,11 @@ router.post('/driver-application', protect, async (req, res) => {
     const wasApproved = req.user.driverApplicationStatus === 'approved';
     const oldVehicle = req.user.vehicle || {};
     const carChanged = wasApproved && ['make', 'model', 'color', 'plate', ...(oldVehicle.plateState ? ['plateState'] : []), ...(oldVehicle.vin ? ['vin'] : [])].some((key) => String(oldVehicle[key] || '').trim().toLowerCase() !== String(incomingVehicle[key] || '').trim().toLowerCase());
+    // Every new photo must be what it says it is. Checked here too, so skipping the check at upload gains nothing.
+    const fresh = Object.fromEntries(Object.entries(documents).filter(([kind, path]) => carried[kind] !== path));
+    const photoResults = await photoCheck.checkStored(fresh);
+    const wrong = Object.keys(photoResults).filter((kind) => photoResults[kind].status === 'rejected');
+    if (wrong.length) return res.status(422).json({ message: wrong.map((kind) => `${DOCUMENT_LABELS[kind] || kind}: ${photoResults[kind].message}`).join(' '), code: 'wrong_photo', photos: wrong });
     const { error: submissionError } = await supabaseAdmin.rpc('submit_driver_application', {
       applicant_id: req.user.id, application_documents: req.body.documents,
       applicant_phone: phone.trim(), applicant_vehicle: incomingVehicle
@@ -337,7 +343,7 @@ router.post('/driver-application', protect, async (req, res) => {
     // New applicants verify their identity and do a first face check (the reference for later checks).
     try { await driverChecks.flag(req.user.id, 'onboarding'); } catch (error) { console.error('Onboarding checks not created', error); }
     // Automatic checks (face, plate, VIN...) start now; approval follows once the driver's own steps are done.
-    await autoApproval.runSafely(req.user.id);
+    await autoApproval.runSafely(req.user.id, { photoResults });
 
     const updatedUser = await fetchUserById(req.user.id);
 
@@ -351,10 +357,10 @@ router.post('/driver-application', protect, async (req, res) => {
 });
 
 
-// Signed upload URLs per account: six documents per application plus retries.
+// Signed upload URLs per account: ten photos per application plus retries.
 const uploadLimiter = createRateLimiter({
   windowMs: parsePositiveInt(process.env.UPLOAD_RATE_LIMIT_WINDOW_MS, 60 * 60 * 1000),
-  max: parsePositiveInt(process.env.UPLOAD_RATE_LIMIT_MAX_REQUESTS, 30),
+  max: parsePositiveInt(process.env.UPLOAD_RATE_LIMIT_MAX_REQUESTS, 60),
   message: 'Too many upload requests. Please try again later.',
   keyPrefix: 'upload',
   keyGenerator: (req) => req.user?.id
@@ -368,6 +374,25 @@ router.post('/verification-upload', protect, uploadLimiter, async (req, res) => 
     if (error) throw error;
     return res.json({ path: data.path, signedUrl: data.signedUrl });
   } catch { return res.status(503).json({ message: 'Document upload unavailable' }); }
+});
+
+// Called straight after an upload: says at once if the photo is not what was asked for.
+const photoCheckLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: 60,
+  message: 'Too many photos checked. Please try again later.',
+  keyPrefix: 'photo-check',
+  keyGenerator: (req) => req.user?.id
+});
+router.post('/verification-check', protect, photoCheckLimiter, async (req, res) => {
+  if (req.user.role !== 'driver') return res.status(403).json({ message: 'Driver account required' });
+  const { kind, path } = req.body;
+  if (!REQUIRED_DOCUMENTS.includes(kind) || typeof path !== 'string' || !new RegExp(`^${req.user.id}/${kind}/[a-f0-9-]{36}$`).test(path)) return res.status(400).json({ message: 'Invalid document' });
+  try {
+    const { [kind]: checked } = await photoCheck.checkStored({ [kind]: path });
+    if (checked.status === 'rejected') return res.status(422).json({ message: checked.message, code: 'wrong_photo' });
+    return res.json({ status: checked.status });
+  } catch (error) { return sendError(res, error, 'The photo could not be checked right now'); }
 });
 
 router.post('/push-token', protect, async (req, res) => {

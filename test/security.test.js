@@ -87,7 +87,7 @@ test('ordinary cancellation is blocked after pickup', async () => {
 });
 test('public signup rejects admin role before creating an auth account', async () => {
   let register;
-  load('routes/authRoutes.js', {express:{Router:()=>({post:(url,...handlers)=>{if(url==='/register')register=handlers.at(-1);},get(){}})},jsonwebtoken:{},'../middleware/authMiddleware':{protect(){},BLOCKED_MESSAGE:'blocked'},'../middleware/rateLimitMiddleware':{createRateLimiter:()=>()=>{},parsePositiveInt:(_,fallback)=>fallback},'../config/supabase':{},'../lib/repository':{}});
+  load('routes/authRoutes.js', {express:{Router:()=>({post:(url,...handlers)=>{if(url==='/register')register=handlers.at(-1);},get(){}})},jsonwebtoken:{},'../middleware/authMiddleware':{protect(){},BLOCKED_MESSAGE:'blocked'},'../middleware/rateLimitMiddleware':{createRateLimiter:()=>()=>{},parsePositiveInt:(_,fallback)=>fallback},'../config/supabase':{},'../lib/repository':{},'../lib/emailCodes':{}});
   const res=response();await register({body:{name:'Admin',email:'admin@example.test',password:'password',role:'admin'}},res);assert.equal(res.code,400);
 });
 test('assigned driver status writes compare the previous state and surface a stale-update conflict', async () => {
@@ -104,35 +104,48 @@ test('assigned driver who is no longer approved cannot advance ride status', asy
   }
   assert.equal(updated,false);
 });
-function authHandlers(supabaseAuth, repository = {}, supabaseAdmin = {}) {
+function authHandlers(supabaseAuth, repository = {}, supabaseAdmin = {}, emailCodes = {}) {
   const handlers={};
-  load('routes/authRoutes.js', {express:{Router:()=>({post:(url,...h)=>{handlers[url]=h.at(-1);},get(){}})},jsonwebtoken:{sign:()=>'token'},'../middleware/authMiddleware':{protect(){}},'../middleware/rateLimitMiddleware':{createRateLimiter:()=>()=>{},parsePositiveInt:(_,fallback)=>fallback},'../config/supabase':{supabaseAuth,supabaseAdmin},'../lib/repository':repository});
+  load('routes/authRoutes.js', {express:{Router:()=>({post:(url,...h)=>{handlers[url]=h.at(-1);},get(){}})},jsonwebtoken:{sign:()=>'token'},'../middleware/authMiddleware':{protect(){}},'../middleware/rateLimitMiddleware':{createRateLimiter:()=>()=>{},parsePositiveInt:(_,fallback)=>fallback},'../config/supabase':{supabaseAuth,supabaseAdmin},'../lib/repository':repository,'../lib/emailCodes':emailCodes});
   return handlers;
 }
-test('registration requires email confirmation and issues no token', async () => {
-  let profile;
-  const handlers=authHandlers({auth:{signUp:async()=>({data:{user:{id:'u1',identities:[{}]}},error:null})}},{upsertProfileRow:async row=>{profile=row;}});
+test('registration emails a code and issues no token', async () => {
+  let profile; const sent=[];
+  const handlers=authHandlers({},{upsertProfileRow:async row=>{profile=row;}},{},{createUnconfirmed:async()=>({user:{id:'u1'},code:'123456'}),sendCode:async(...args)=>{sent.push(args);}});
   const res=response();await handlers['/register']({body:{name:'Pat',email:'Pat@Example.test',password:'password',role:'parent',acceptTerms:true}},res);
   assert.equal(res.code,202);assert.equal(res.body.requiresEmailVerification,true);assert.equal(res.body.token,undefined);assert.equal(profile.email,'pat@example.test');
+  assert.deepEqual(sent,[['pat@example.test','123456','confirm']]);
 });
-test('registration for an existing email looks identical and writes no profile', async () => {
-  let wrote=false;
-  const handlers=authHandlers({auth:{signUp:async()=>({data:{user:{id:'existing',identities:[]}},error:null})}},{upsertProfileRow:async()=>{wrote=true;}});
+test('registration for an existing email looks identical, writes no profile and emails its owner', async () => {
+  let wrote=false; const asked=[];
+  const handlers=authHandlers({},{upsertProfileRow:async()=>{wrote=true;}},{},{createUnconfirmed:async()=>({user:null,code:null}),requestCode:async email=>{asked.push(email);}});
   const res=response();await handlers['/register']({body:{name:'Pat',email:'pat@example.test',password:'password',acceptTerms:true}},res);
-  assert.equal(res.code,202);assert.equal(wrote,false);
+  assert.equal(res.code,202);assert.equal(res.body.requiresEmailVerification,true);assert.equal(wrote,false);assert.deepEqual(asked,['pat@example.test']);
 });
-test('registration signs the user in when Supabase confirms the email at signup', async () => {
-  let profile;
-  const user={id:'u2',email:'pat@example.test',email_confirmed_at:'2026-01-01',identities:[{}],user_metadata:{name:'Pat',role:'parent'}};
-  const handlers=authHandlers({auth:{signUp:async()=>({data:{user,session:{access_token:'s'}},error:null})}},{upsertProfileRow:async row=>{profile=row;},fetchUserById:async()=>profile&&{id:'u2',name:'Pat',email:profile.email,role:profile.role,tokenVersion:0}});
-  const res=response();await handlers['/register']({body:{name:'Pat',email:'pat@example.test',password:'password',role:'parent',acceptTerms:true}},res);
-  assert.equal(res.code,201);assert.equal(res.body.token,'token');assert.equal(res.body.role,'parent');assert.equal(res.body.requiresEmailVerification,undefined);
+test('registration says so when the code could not be emailed', async () => {
+  const handlers=authHandlers({},{upsertProfileRow:async()=>{}},{},{createUnconfirmed:async()=>({user:{id:'u1'},code:'123456'}),sendCode:async()=>{throw Object.assign(Error('We could not send the email'),{status:503});}});
+  const res=response();await handlers['/register']({body:{name:'Pat',email:'pat@example.test',password:'password',acceptTerms:true}},res);
+  assert.equal(res.code,503);assert.equal(res.body.requiresEmailVerification,undefined);
 });
-test('registration is refused without agreeing to the terms', async () => {
+test('registration is refused for a malformed email or without agreeing to the terms', async () => {
   let called=false;
-  const handlers=authHandlers({auth:{signUp:async()=>{called=true;return {data:{},error:null};}}});
-  const res=response();await handlers['/register']({body:{name:'Pat',email:'pat@example.test',password:'password',role:'parent'}},res);
-  assert.equal(res.code,400);assert.equal(called,false);
+  const handlers=authHandlers({},{},{},{createUnconfirmed:async()=>{called=true;}});
+  for (const body of [{email:'pat@example.test'},{email:'nonsense',acceptTerms:true}]) {
+    const res=response();await handlers['/register']({body:{name:'Pat',password:'password',role:'parent',...body}},res);assert.equal(res.code,400);
+  }
+  assert.equal(called,false);
+});
+test('a code signs in the account it belongs to; a wrong one does not', async () => {
+  const handlers=authHandlers({},{fetchUserById:async id=>({id,name:'Pat',email:'pat@example.test',role:'parent',tokenVersion:0})},{},{redeemCode:async(email,code)=>code==='123456'?{id:'u1',email}:null});
+  const ok=response();await handlers['/verify-code']({body:{email:'Pat@example.test',code:'123456'}},ok);assert.equal(ok.body.token,'token');assert.equal(ok.body.id,'u1');
+  const bad=response();await handlers['/verify-code']({body:{email:'pat@example.test',code:'000000'}},bad);assert.equal(bad.code,400);assert.equal(bad.body.token,undefined);
+});
+test('asking for a code answers the same for known, unknown and failing addresses', async () => {
+  const answers=[];
+  for (const requestCode of [async()=>{},async()=>{throw Error('mail down');}]) {
+    const res=response();await authHandlers({},{},{},{requestCode})['/send-code']({body:{email:'pat@example.test'}},res);answers.push([res.code,res.body.message]);
+  }
+  assert.deepEqual(answers[0],answers[1]);
 });
 test('login is refused until the email is confirmed', async () => {
   for (const result of [{data:{user:null},error:{code:'email_not_confirmed'}},{data:{user:{id:'u1',email_confirmed_at:null}},error:null}]) {

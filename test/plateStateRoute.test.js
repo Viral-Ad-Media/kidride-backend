@@ -20,6 +20,8 @@ stub('../lib/verification', {
 const flags = [];
 stub('../lib/driverChecks', { flag: async (id, reason) => { flags.push(reason); } });
 stub('../lib/autoApproval', { runSafely: async () => {} });
+let photos = {};
+stub('../lib/photoCheck', { checkStored: async () => photos });
 stub('../middleware/authMiddleware', { protect: (req, res, next) => next() });
 
 const router = require('../routes/userRoutes');
@@ -60,4 +62,21 @@ test('an approved driver moving the plate to another state shows the car again; 
   assert.ok(flags.includes('details_changed'));
   await send({ ...CAR, plateState: 'CA' }, approved({ ...CAR, plate: 'ABC1234' }));
   assert.equal(flags.includes('details_changed'), false);
+});
+
+test('a wrong photo is refused by name and nothing is saved', async () => {
+  photos = { license: { status: 'rejected', note: 'Not a licence', message: 'This does not look like a driving licence.' } };
+  const res = await send(CAR);
+  photos = {};
+  assert.equal(res.statusCode, 422);
+  assert.equal(res.body.code, 'wrong_photo');
+  assert.match(res.body.message, /Driving licence: This does not look like/);
+  assert.equal(saved.length, 0);
+});
+
+test('photos that could not be checked are still accepted', async () => {
+  photos = { license: { status: 'unchecked', note: 'Photo checks unavailable' } };
+  const res = await send(CAR);
+  photos = {};
+  assert.equal(res.statusCode, 200, res.body?.message);
 });

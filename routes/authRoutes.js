@@ -6,6 +6,7 @@ const { supabaseAdmin, supabaseAuth } = require('../config/supabase');
 const { fetchUserById, upsertProfileRow } = require('../lib/repository');
 const { sendError } = require('../lib/http');
 const { TERMS_VERSION } = require('../lib/account');
+const emailCodes = require('../lib/emailCodes');
 
 const router = express.Router();
 
@@ -18,10 +19,16 @@ const authLimiter = createRateLimiter({
   keyPrefix: 'auth'
 });
 
+// Per address, whoever is asking: nobody's inbox gets flooded and codes cannot be guessed.
+const byEmail = (req) => (typeof req.body?.email === 'string' && req.body.email.trim() ? req.body.email.trim().toLowerCase().slice(0, 254) : null);
+const emailLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 6, message: 'Too many emails sent to this address. Try again in an hour.', keyPrefix: 'email-code', keyGenerator: byEmail });
+const guessLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10, message: 'Too many wrong codes. Try again in 15 minutes.', keyPrefix: 'code-guess', keyGenerator: byEmail });
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 const VALID_ROLES = new Set(['parent', 'driver']);
 const VERIFICATION_REQUIRED_RESPONSE = {
   requiresEmailVerification: true,
-  message: 'Check your email for a confirmation link, then log in.'
+  message: 'We emailed you a code. Enter it to finish.'
 };
 const normalizeEmail = (value = '') => value.trim().toLowerCase();
 
@@ -90,16 +97,7 @@ const resolveAuthenticatedUser = async (userId, includeToken = false, authUser =
   return formatAuthUser(user, includeToken ? generateToken(user) : undefined);
 };
 
-const isExistingAccountError = (error) => {
-  if (!error) {
-    return false;
-  }
-
-  const message = String(error.message || '').toLowerCase();
-  return error.status === 422 || message.includes('already been registered');
-};
-
-router.post('/register', authLimiter, async (req, res) => {
+router.post('/register', authLimiter, emailLimiter, async (req, res) => {
   const { name, email, password, role } = req.body;
   const normalizedName = typeof name === 'string' ? name.trim() : '';
   const normalizedEmail = typeof email === 'string' ? normalizeEmail(email) : '';
@@ -115,6 +113,9 @@ router.post('/register', authLimiter, async (req, res) => {
   if (normalizedName.length > 80 || normalizedEmail.length > 254) {
     return res.status(400).json({ message: 'Name or email is too long' });
   }
+  if (!EMAIL.test(normalizedEmail)) {
+    return res.status(400).json({ message: 'Enter a valid email address' });
+  }
 
   if (!VALID_ROLES.has(normalizedRole)) {
     return res.status(400).json({ message: 'role must be parent or driver' });
@@ -125,70 +126,59 @@ router.post('/register', authLimiter, async (req, res) => {
     return res.status(400).json({ message: 'Please agree to the Terms of Service and Privacy Policy' });
   }
 
-  let createdUserId = null;
-
   try {
-    // signUp (unlike admin.createUser) leaves the email unconfirmed and has
-    // Supabase send a confirmation link, so ownership is proven before login.
-    const { data, error } = await supabaseAuth.auth.signUp({
-      email: normalizedEmail,
-      password,
-      options: {
-        data: {
-          name: normalizedName,
-          role: normalizedRole
-        },
-        ...(process.env.EMAIL_REDIRECT_URL ? { emailRedirectTo: process.env.EMAIL_REDIRECT_URL } : {})
-      }
-    });
+    // The account stays unconfirmed, and cannot be signed in to, until the emailed code comes back.
+    const { user, code } = await emailCodes.createUnconfirmed({ email: normalizedEmail, password, name: normalizedName, role: normalizedRole });
 
-    if (error) {
-      if (isExistingAccountError(error)) {
-        return res.status(400).json({ message: 'User already exists' });
-      }
-
-      throw error;
+    if (!user) {
+      // Already a confirmed account. Answer exactly the same, so sign-up cannot be used to find
+      // out who has one, and email its owner a sign-in code instead.
+      await emailCodes.requestCode(normalizedEmail);
+      return res.status(202).json(VERIFICATION_REQUIRED_RESPONSE);
     }
 
-    if (!data.user) {
-      return res.status(400).json({ message: 'Invalid user data' });
+    await upsertProfileRow(createProfilePayload({ id: user.id, name: normalizedName, email: normalizedEmail, role: normalizedRole }));
+    // Best-effort until the legal migration has run: never block a sign-up on it.
+    try {
+      const { error: termsError } = await supabaseAdmin.from('profiles')
+        .update({ terms_accepted_at: new Date().toISOString(), terms_version: TERMS_VERSION })
+        .eq('id', user.id);
+      if (termsError) throw termsError;
+    } catch (termsError) {
+      console.error('Could not record terms acceptance', termsError?.message);
     }
 
-    // Supabase returns a user without identities for an already-registered
-    // email; respond identically so registration cannot enumerate accounts.
-    const isNewUser = Array.isArray(data.user.identities) && data.user.identities.length > 0;
-    if (isNewUser) {
-      createdUserId = data.user.id;
-      await upsertProfileRow(createProfilePayload({
-        id: data.user.id,
-        name: normalizedName,
-        email: normalizedEmail,
-        role: normalizedRole
-      }));
-      // Best-effort until the legal migration has run: never block a sign-up on it.
-      try {
-        const { error: termsError } = await supabaseAdmin.from('profiles')
-          .update({ terms_accepted_at: new Date().toISOString(), terms_version: TERMS_VERSION })
-          .eq('id', data.user.id);
-        if (termsError) throw termsError;
-      } catch (termsError) {
-        console.error('Could not record terms acceptance', termsError?.message);
-      }
-
-      // With "Confirm email" switched off in Supabase the account is confirmed at
-      // signup and a session comes back, so sign the user straight in.
-      if (data.session && data.user.email_confirmed_at) {
-        return res.status(201).json(await resolveAuthenticatedUser(data.user.id, true, data.user));
-      }
-    }
-
+    // If the email cannot be sent the person is told, and signing up again simply sends a new code.
+    await emailCodes.sendCode(normalizedEmail, code, 'confirm');
     return res.status(202).json(VERIFICATION_REQUIRED_RESPONSE);
   } catch (error) {
-    if (createdUserId) {
-      await supabaseAdmin.auth.admin.deleteUser(createdUserId);
-    }
-
     return sendError(res, error, 'Unable to create account right now');
+  }
+});
+
+// Email a one-time code: to sign in without a password, or another one for a new account.
+// The answer is the same whether or not the email has an account.
+router.post('/send-code', authLimiter, emailLimiter, async (req, res) => {
+  const email = typeof req.body.email === 'string' ? normalizeEmail(req.body.email) : '';
+  if (!EMAIL.test(email)) return res.status(400).json({ message: 'Enter your email address' });
+  try { await emailCodes.requestCode(email); }
+  catch (error) { console.error('Sign-in code request failed', error.message); }
+  return res.json({ message: 'If that email has a KidRide account, a code is on its way. Check your spam folder too.' });
+});
+
+// Swap the emailed code for a session. A new account is confirmed by this, and its password is set to
+// the one sent here (see lib/emailCodes.js).
+router.post('/verify-code', authLimiter, guessLimiter, async (req, res) => {
+  const email = typeof req.body.email === 'string' ? normalizeEmail(req.body.email) : '';
+  const { code, password } = req.body;
+  if (!EMAIL.test(email) || typeof code !== 'string' || !code.trim()) return res.status(400).json({ message: 'Enter the code from your email' });
+  if (password !== undefined && (typeof password !== 'string' || password.length < 8 || password.length > 72)) return res.status(400).json({ message: 'Password must be 8 to 72 characters' });
+  try {
+    const user = await emailCodes.redeemCode(email, code, password);
+    if (!user) return res.status(400).json({ message: 'That code is wrong or has expired. Check it, or ask for a new one.', code: 'bad_code' });
+    return res.json(await resolveAuthenticatedUser(user.id, true, user));
+  } catch (error) {
+    return sendError(res, error, 'Unable to check the code right now');
   }
 });
 
